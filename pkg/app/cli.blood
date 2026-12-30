@@ -5,6 +5,7 @@ blood-browser COMMAND [OPTIONS] URL ...
 
 START HERE
   screenshot URL -o page.png        Capture a page you can inspect
+  open URL                           Render a page and show it in a native headed window
   markdown URL                      Read a page as clean Markdown
   text URL                          Extract plain text for a quick pass
   html URL                          Save page markup
@@ -111,6 +112,7 @@ priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
     option(mut s, "wait-function", "", "Wait for a truthy JavaScript expression")
     option(mut s, "delay-ms", "", "Extra wait in milliseconds")
     option(mut s, "advance-ms", "", "Let this much page time pass after loading, without waiting for it: timers and script animations run")
+    flag(mut s, "solve-turnstile", "Try to clear a Cloudflare Turnstile challenge after loading")
     option(mut s, "settle-ms", "", "Soft limit on script settling, in milliseconds (5000)")
     option(mut s, "timeout", "", "Total timeout in milliseconds (30000)")
     option(mut s, "header", "H", "Name: value (repeatable)")
@@ -216,7 +218,7 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.S
             set_field(mut r, key, .Str(text), true)?
         }
     }
-    for name in ["landscape","print-background","header-footer","tagged-pdf","dark","full-page","transparent","main-only","prefer-markdown","insecure","json","timings"] {
+    for name in ["landscape","print-background","header-footer","tagged-pdf","dark","full-page","transparent","main-only","prefer-markdown","insecure","json","timings","solve-turnstile"] {
         if has(m, name) { set_field(mut r, name.replace("-", "_"), .Bool(true), true)? }
     }
     if has(m, "viewport") {

@@ -1,0 +1,144 @@
+/// Cloudflare Turnstile recognition and clicking, shared by page jobs and the
+/// browser tools. It mirrors the public flow of an interactive challenge: wait
+/// for the widget, click its checkbox with a real mouse event, wait for the
+/// challenge to clear, and retry a few times.
+namespace app
+
+/// Returns a plain object describing the challenge on the current document.
+/// No element or geometry is exposed across origins; the box is the one the
+/// top document can see.
+pub const TURNSTILE_STATE: str = """
+(function(){
+  var out = { ctype: '', embedded: false, marker: false, box: false, x: 0, y: 0, w: 0, h: 0, token: false };
+  try {
+    var scripts = document.getElementsByTagName('script');
+    for (var i = 0; i < scripts.length; i++) {
+      var src = scripts[i].getAttribute('src') || '';
+      if (src.indexOf('challenges.cloudflare.com/turnstile/v') >= 0) out.embedded = true;
+      var text = scripts[i].textContent || '';
+      var m = text.match(/cType\\s*:\\s*['"](non-interactive|managed|interactive)['"]/);
+      if (m) out.ctype = m[1];
+    }
+    var title = document.title || '';
+    var body = document.body ? (document.body.textContent || '') : '';
+    if (title.indexOf('Just a moment') >= 0 || body.indexOf('Performing security verification') >= 0 ||
+        body.indexOf('Verify you are human') >= 0 || body.indexOf('Checking if the site connection is secure') >= 0 ||
+        body.indexOf('Attention Required! | Cloudflare') >= 0) out.marker = true;
+    var token = document.querySelector('input[name="cf-turnstile-response"]');
+    if (token && token.value) out.token = true;
+    var el = null;
+    try {
+      var frames = document.getElementsByTagName('iframe');
+      for (var j = 0; j < frames.length; j++) {
+        var frameSrc = frames[j].getAttribute('src') || '';
+        if (frameSrc.indexOf('challenges.cloudflare.com') >= 0) { el = frames[j]; break; }
+      }
+    } catch (e) {}
+    if (!el) {
+      try {
+        var selectors = out.embedded
+          ? ['#cf_turnstile div', '#cf-turnstile div', '.turnstile>div>div']
+          : ['.main-content p+div>div>div', '#challenge-stage', '#cf-challenge-running', '#challenge-form'];
+        for (var k = 0; k < selectors.length && !el; k++) {
+          try { el = document.querySelector(selectors[k]); } catch (e) {}
+        }
+      } catch (e) {}
+    }
+    if (el) {
+      try { if (el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+      var r = el.getBoundingClientRect();
+      if (r && r.width > 0 && r.height > 0) {
+        out.box = true;
+        out.x = r.left;
+        out.y = r.top;
+        out.w = r.width;
+        out.h = r.height;
+      }
+    }
+  } catch (e) {}
+  return out;
+})()
+"""
+
+priv fn state_text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+priv fn state_flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { return x.as_bool() ?? false }
+    false
+}
+priv fn state_number(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) { return x.as_f64() ?? 0.0 }
+    0.0
+}
+
+/// Whether the page still needs a Turnstile action: a Cloudflare interstitial
+/// (`cType` or its waiting text) or an embedded widget without a token yet.
+pub fn turnstile_present(state: std.json.Value) -> bool {
+    if state_text(state, "ctype") != "" || state_flag(state, "marker") { return true }
+    state_flag(state, "embedded") && !state_flag(state, "token")
+}
+
+pub fn page_turnstile_state(mut p: web.Page) -> std.json.Value fails { web.LoadError, web.ScriptError } {
+    let text = p.evaluate(TURNSTILE_STATE)?
+    std.json.Value.parse(text) ?? .Null
+}
+
+/// Click with real mouse events at a top-viewport coordinate, entering the
+/// frame under the pointer when the widget is an iframe.
+pub fn click_page_at(mut p: web.Page, x: f32, y: f32) -> bool {
+    let (a, at) = hit_at(mut p, x, y)
+    if a.node.is_none() { return false }
+    let h = p.open_heap(a.doc) ?? return false
+    web.user_move(mut p.runtimes[h.ix], a.node, web.Pointer { at })
+    web.user_down(mut p.runtimes[h.ix], a.node, web.Pointer { at, buttons: 1, count: 1 })
+    web.user_up(mut p.runtimes[h.ix], a.node, web.Pointer { at, count: 1 })
+    p.close_heap(h)
+    true
+}
+
+priv fn pause(mut p: web.Page, ms: u64, until: u64) -> bool {
+    let now = std.perf.now_ns()
+    if now >= until { return false }
+    let left = (until - now) / 1_000_000
+    let wait = std.num.min(ms, if left == 0 { 1 } else { left })
+    p.wait(.Delay(wait), left) catch { _ => return false }
+    true
+}
+
+/// Try to clear a Turnstile challenge within `timeout_ms` of total time.
+/// Returns true when no challenge remains.
+pub fn solve_turnstile(mut p: web.Page, timeout_ms: u64) -> bool {
+    if !p.host.o.scripts { return false }
+    let until = web.deadline_in(timeout_ms)
+    let discover = std.num.min(until, web.deadline_in(5000))
+    let found = false
+    while std.perf.now_ns() < discover {
+        let state = page_turnstile_state(mut p) catch { _ => return false }
+        if turnstile_present(state) { found = true; break }
+        if !pause(mut p, 100, discover) { break }
+    }
+    if !found { return false }
+    for _attempt in 0..3 {
+        if std.perf.now_ns() >= until { break }
+        let state = page_turnstile_state(mut p) catch { _ => return false }
+        if !turnstile_present(state) { return true }
+        let has_box = state_flag(state, "box")
+        if has_box {
+            let x = state_number(state, "x") + 27.0
+            let y = state_number(state, "y") + 26.0
+            let _ = click_page_at(mut p, x.to_f32(), y.to_f32())
+        }
+        let wait_for = if has_box { 10000 } else { 2000 }
+        let check = std.num.min(until, web.deadline_in(wait_for))
+        while std.perf.now_ns() < check {
+            if !pause(mut p, 100, check) { break }
+            let after = page_turnstile_state(mut p) catch { _ => return false }
+            if !turnstile_present(after) { return true }
+            if !has_box && state_flag(after, "box") { break }
+        }
+    }
+    let last = page_turnstile_state(mut p) catch { _ => return false }
+    !turnstile_present(last)
+}

@@ -156,5 +156,6 @@ priv fn cdp_config(args: [str], secret: str) -> CdpConfig fails { ApiError } {
     c.addons = !serve && automation && !extensions_disabled && local && c.token == "" && (c.pipe || c.port == 0)
     c.page.files = c.token == "" || files
     c.page.private_networks = c.token == "" || private_networks == .Some(true)
+    c.page.webdriver = c.webdriver
     c
 }

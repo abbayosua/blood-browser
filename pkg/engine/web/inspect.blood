@@ -128,7 +128,7 @@ pub linear struct Tools {
     /// A phone or tablet.
     pub mobile: bool = false
     /// What `navigator.webdriver` and `hardwareConcurrency` say.
-    pub automated: bool = true
+    pub automated: bool = false
     pub cores: u64 = 8
     /// `document.cookie` is empty and keeps nothing.
     pub no_cookies: bool = false

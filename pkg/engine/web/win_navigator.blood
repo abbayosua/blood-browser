@@ -9,7 +9,12 @@ pub fn WindowControlsOverlay_get_titlebar_area_rect(mut rt: js.Runtime) -> Handl
 
 pub fn WorkerNavigator_user_agent_data(mut rt: js.Runtime) -> js.Value { Navigator_user_agent_data(mut rt) }
 pub fn WorkerNavigator_connection(mut rt: js.Runtime) -> js.Value { Navigator_connection(mut rt) }
-pub fn Navigator_user_agent_data(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_NAVIGATOR_UA_DATA) }
+pub fn Navigator_user_agent_data(mut rt: js.Runtime) -> js.Value {
+    // Safari has no navigator.userAgentData. Keep the object only when a
+    // client supplied explicit client hints (CDP/BiDi emulation).
+    if !rt.host.tools.client_hints.is_object() { return js.UNDEFINED }
+    win_object(mut rt, CLS_NAVIGATOR_UA_DATA)
+}
 priv fn ua_text(rt: js.Runtime, key: str, fallback: str) -> str {
     if rt.host.tools.client_hints.get_view(key) is .Some(value) { return value.as_str() ?? base.own(fallback) }
     base.own(fallback)
@@ -21,7 +26,7 @@ priv fn ua_bool(rt: js.Runtime, key: str) -> bool {
 }
 
 pub fn NavigatorUAData_mobile(rt: js.Runtime) -> bool { ua_bool(rt,"mobile") }
-pub fn NavigatorUAData_platform(rt: js.Runtime) -> str { ua_text(rt,"platform","Linux") }
+pub fn NavigatorUAData_platform(rt: js.Runtime) -> str { ua_text(rt,"platform","macOS") }
 
 priv fn ua_brands(mut rt: js.Runtime, key: str, version: str) -> js.Value {
     let list: Vec<js.Value> = []
@@ -41,7 +46,7 @@ priv fn ua_brands(mut rt: js.Runtime, key: str, version: str) -> js.Value {
         }
     } else {
         let b = rt.new_object()
-        win_text(mut rt,b,"brand","blood-browser")
+        win_text(mut rt,b,"brand","Safari")
         win_text(mut rt,b,"version",version)
         list.push(b)
     }
@@ -62,7 +67,7 @@ pub fn NavigatorUAData_to_json(mut rt: js.Runtime) -> js.Value {
 }
 pub fn NavigatorUAData_get_high_entropy_values(mut rt: js.Runtime, hints: Vec<str>) -> js.Value {
     let o = NavigatorUAData_to_json(mut rt)
-    for pair in [("architecture","x86"),("bitness","64"),("platformVersion",""),("model",""),("uaFullVersion","0.1")] {
+    for pair in [("architecture","arm"),("bitness","64"),("platformVersion",""),("model",""),("uaFullVersion","18.6")] {
         if hints.contains(pair.0) {
             let text = ua_text(rt,pair.0,pair.1)
             win_text(mut rt,o,pair.0,text)

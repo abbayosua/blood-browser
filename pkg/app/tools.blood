@@ -34,6 +34,7 @@ pub fn browser_tools() -> Vec<Tool> {
         Tool { name:"press", description:"Press a key such as Enter or Tab, optionally focusing a target first.", fields:"$pick key!", network:true, destructive:true }
         Tool { name:"scroll", description:"Scroll by x and y CSS pixels, down one viewport step by default.", fields:"x y", network:true }
         Tool { name:"wait", description:"Wait for a selector, role, text or ref, or delay for ms. Use timeoutMs to bound the wait.", fields:"$pick ms", read:true }
+        Tool { name:"solve_turnstile", description:"Wait for and try to clear a Cloudflare Turnstile challenge on the current page.", fields:"", network:true, destructive:true }
         Tool { name:"extract", description:"Apply a field schema: {title: 'h1', links: {selector:'a',attr:'href',all:true}}. Returns JSON data.", fields:"schema! selector $page", read:true }
         Tool { name:"evaluate", description:"Evaluate page JavaScript and await its result as JSON. No host APIs. Code can change data.", fields:"expression! $page", network:true, destructive:true }
         Tool { name:"cookies", description:"List cookie names and scopes without values, or clear this browser's cookies.", fields:"action offset limit", destructive:true }

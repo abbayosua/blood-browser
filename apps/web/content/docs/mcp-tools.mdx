@@ -57,6 +57,7 @@ Unknown fields are rejected.
 | `scroll` | Scroll by x and y CSS pixels, down one viewport step by default. | None | `x`, `y` |
 | `search` | Navigate to web search results. The query goes to the configured search provider. | `query` | None |
 | `select` | Choose an option by its exact value in a select control. | `value` | `ref`, `selector`, `role`, `name`, `text`, `frame` |
+| `solve_turnstile` | Wait for and try to clear a Cloudflare Turnstile challenge on the current page. | None | None |
 | `structured_data` | Read metadata and embedded structured data. | None | `offset`, `limit`, `frame` |
 | `tabs` | List, open, switch or close tabs in this browser. Use tab IDs from list. | None | `action`, `tab`, `offset`, `limit` |
 | `tree` | Inspect the rendered page, frames and shadow roots. Reuse short element refs until navigation. | None | `offset`, `limit`, `frame` |
@@ -120,6 +121,7 @@ Hints describe expected effects. They do not grant or enforce permissions.
 | `scroll` | `false` | `false` | `true` | `false` |
 | `search` | `true` | `false` | `true` | `false` |
 | `select` | `true` | `false` | `true` | `false` |
+| `solve_turnstile` | `true` | `false` | `true` | `false` |
 | `structured_data` | `false` | `true` | `false` | `true` |
 | `tabs` | `true` | `false` | `false` | `false` |
 | `tree` | `false` | `true` | `false` | `true` |

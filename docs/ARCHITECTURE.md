@@ -189,7 +189,9 @@ A package may offer more. Changing one of these signatures needs every caller fi
 
 `web` caches styles and layout with the document version they were computed for. A script that reads geometry gets a fresh layout only when something changed.
 
-**User agent.** The default is `Mozilla/5.0 (…) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 blood-browser/0.1`. The compatibility part is there because sites choose their scripts by it: with an unknown browser they serve bundles for browsers of ten years ago, or a notice to upgrade. Our own name stays in it, and the client hints name only us. We don't imitate Chrome beyond that (no `window.chrome`, for example). `--user-agent` changes it.
+**User agent and fingerprint.** The default identity is Safari on an Intel Mac: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15`. There is no `blood-browser` token in it. `navigator.vendor` is `Apple Computer, Inc.`, `navigator.platform` is `MacIntel`, `navigator.userAgentData` is absent unless a client supplies explicit client hints, and `Sec-CH-UA*` headers are not sent by default. WebGL reports `Apple Inc.` / `Apple GPU`. The engine is still Blood, not WebKit or Chromium: `window.chrome` is absent, plugins are empty, and TLS/HTTP2 are Blood's own. `--user-agent` changes the UA string. `--solve-turnstile` runs the Turnstile helper after loading.
+
+**Headed mode.** `blood-browser open [OPTIONS] URL` renders with the ordinary job pipeline and displays the bitmap in a native window through Blood's `ui` package (AppKit/Metal on macOS, Win32 on Windows, wgpu on Linux). The window has an address bar: clicking Go or pressing Enter renders the typed URL and replaces the shown image. Pointer and keyboard events are not forwarded into the page DOM yet; navigation is the only interactive control.
 
 ## JavaScript engine (`pkg/engine/js`)
 

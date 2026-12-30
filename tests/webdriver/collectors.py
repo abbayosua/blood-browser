@@ -51,7 +51,7 @@ def exercise(driver, origin):
                  contexts=[tab], maxEncodedDataSize=1024)['collector']
         send(4, 'network.setCacheBehavior', cacheBehavior='bypass', contexts=[tab])
         hints = 'userAgentClientHints.setClientHintsOverride'
-        prior = driver.execute_script('return navigator.userAgentData.platform')
+        prior = driver.execute_script('return navigator.userAgentData ? navigator.userAgentData.platform : null')
         send(100,hints,contexts=[tab],clientHints=dict(mobile=True, platform='TestOS', architecture='TestCPU',
              brands=[dict(brand='Test browser', version='1')]))
         assert driver.execute_script('return navigator.userAgentData.mobile') is True
@@ -73,7 +73,7 @@ def exercise(driver, origin):
         assert headers.get('sec-ch-ua-mobile') == '?1', headers
         assert headers.get('sec-ch-ua') == '"Test browser";v="1"', headers
         send(101,hints,contexts=[tab],clientHints=None)
-        assert driver.execute_script('return navigator.userAgentData.platform') == prior
+        assert driver.execute_script('return navigator.userAgentData ? navigator.userAgentData.platform : null') == prior
         assert request['timings']['responseEnd'] >= request['timings']['responseStart'] > 0
         req = dict(request=rid, collector=a, dataType='request')
         res = dict(request=rid, collector=a, dataType='response')

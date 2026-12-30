@@ -425,9 +425,7 @@ priv fn window_6(mut rt: js.Runtime, a: js.Args) fails { js.Throw } {
 @inline(never)
 priv fn window_8(mut rt: js.Runtime, a: js.Args) fails { js.Throw } {
     let _ = web.bind.this_ref(mut rt, a, web.CLS_NAVIGATOR, web.CLS_NAVIGATOR)?
-    if web.bind.cached(mut rt, a, web.MOD_WINDOW | 8) { return }
     rt.ret = web.Navigator_user_agent_data(mut rt)
-    web.bind.cache(mut rt, a, web.MOD_WINDOW | 8)
 }
 
 /// Navigator.connection
@@ -894,9 +892,7 @@ priv fn window_154(mut rt: js.Runtime, a: js.Args) fails { js.Throw } {
 @inline(never)
 priv fn window_155(mut rt: js.Runtime, a: js.Args) fails { js.Throw } {
     let _ = web.bind.this_ref(mut rt, a, web.CLS_WORKER_NAVIGATOR, web.CLS_WORKER_NAVIGATOR)?
-    if web.bind.cached(mut rt, a, web.MOD_WINDOW | 155) { return }
     rt.ret = web.WorkerNavigator_user_agent_data(mut rt)
-    web.bind.cache(mut rt, a, web.MOD_WINDOW | 155)
 }
 
 /// WorkerNavigator.connection

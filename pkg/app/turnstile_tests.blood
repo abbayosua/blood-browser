@@ -1,0 +1,40 @@
+namespace app
+
+test "turnstile detection recognizes interstitials, embedded widgets and solved pages" {
+    let managed = std.json.Value.parse("{\"ctype\":\"managed\",\"embedded\":false,\"marker\":true,\"box\":true,\"token\":false}")?
+    assert turnstile_present(managed)
+    let interactive = std.json.Value.parse("{\"ctype\":\"interactive\",\"embedded\":false,\"marker\":false,\"box\":false,\"token\":false}")?
+    assert turnstile_present(interactive)
+    let embedded = std.json.Value.parse("{\"ctype\":\"\",\"embedded\":true,\"marker\":false,\"box\":true,\"token\":false}")?
+    assert turnstile_present(embedded)
+    let solved = std.json.Value.parse("{\"ctype\":\"\",\"embedded\":true,\"marker\":false,\"box\":true,\"token\":true}")?
+    assert !turnstile_present(solved)
+    let plain = std.json.Value.parse("{\"ctype\":\"\",\"embedded\":false,\"marker\":false,\"box\":false,\"token\":false}")?
+    assert !turnstile_present(plain)
+}
+
+test "turnstile state reads the challenge type from page scripts" {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<title>Just a moment...</title><script>window.challenge={cType: 'managed'}</script><p>Performing security verification", "https://example.test/")
+    let state = page_turnstile_state(mut p)?
+    assert turnstile_present(state)
+    assert state_text(state, "ctype") == "managed"
+    assert state_flag(state, "marker")
+}
+
+test "solve_turnstile is a request field" {
+    let body = read_request(.Markdown, "{\"url\":\"example.com\",\"solve_turnstile\":true}", "")?
+    assert body.job.solve_turnstile
+    let query = read_request(.Markdown, "", "url=example.com&solve_turnstile=true")?
+    assert query.job.solve_turnstile
+    let plain = read_request(.Markdown, "{\"url\":\"example.com\"}", "")?
+    assert !plain.job.solve_turnstile
+}
+
+test "turnstile solver leaves an ordinary page alone" {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<title>Plain</title><p>Nothing here", "https://example.test/")
+    assert !solve_turnstile(mut p, 100)
+}

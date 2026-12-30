@@ -21,9 +21,9 @@ priv fn floats(v: [f32;4]) -> Reply { .Floats([v[0],v[1],v[2],v[3]]) }
 priv fn parameter(mut g: Context, k: u32) -> Reply {
     let s = g.state
     match k {
-        0x1f00 | 0x9245 => .Text("Blood Browser")
-        0x1f01 | 0x9246 => .Text("Blood software rasterizer")
-        0x1f02 => .Text(if g.settings.two { "WebGL 2.0 (Blood Browser)" } else { "WebGL 1.0 (Blood Browser)" })
+        0x1f00 | 0x9245 => .Text("Apple Inc.")
+        0x1f01 | 0x9246 => .Text("Apple GPU")
+        0x1f02 => .Text(if g.settings.two { "WebGL 2.0" } else { "WebGL 1.0" })
         0x8b8c => .Text(if g.settings.two { "WebGL GLSL ES 3.00 (Blood)" } else { "WebGL GLSL ES 1.0 (Blood)" })
         0x0d33 | 0x84e8 => .Int(4096)
         0x851c => .Int(2048)

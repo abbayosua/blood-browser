@@ -1,0 +1,49 @@
+/// Live interaction helpers a browser window keeps using on one open page: changing the
+/// viewport and typing at the focused control.
+namespace web
+
+/// Give the page another viewport size, in CSS pixels, and output scale. Styles,
+/// media queries and layout start again and every document gets a `resize` event.
+pub fn Page.resize(mut p: Page, w: f32, h: f32, scale: f32) {
+    let width = std.f32.clamp(w, 1.0, 16384.0)
+    let height = std.f32.clamp(h, 1.0, 16384.0)
+    let sc = std.f32.clamp(scale, 0.1, 10.0)
+    if p.host.o.width == width && p.host.o.height == height && p.host.o.scale == sc { return }
+    p.host.o.width = width
+    p.host.o.height = height
+    p.host.o.scale = sc
+    let size = base.Size { w: width, h: height }
+    let media = media_of(p.host.o, size)
+    let docs = p.host.documents()
+    for doc in 0u32..docs {
+        p.host.view_at(doc, { mut view =>
+            view.size = size
+            view.phone_dirty = true
+            view.css.media = media.clone()
+            view.sheets_dirty = true
+            view.layout_dirty = true
+        })
+    }
+    p.host.enter(p.top)
+    if p.open_heap(p.top) is .Some(hh) {
+        user_resized(mut p.runtimes[hh.ix])
+        p.close_heap(hh)
+    }
+}
+
+/// Type UTF-8 text at whichever control or editable element has focus, without clicking first.
+pub fn Page.type_focused(mut p: Page, text: str) fails { LoadError } {
+    if text.is_empty() { return }
+    input_type_text(mut p, base.NO_NODE, text)?
+}
+
+/// Stop loading the current document and its frames, as `window.stop()` does.
+pub fn Page.stop(mut p: Page) {
+    p.host.enter(p.top)
+    if p.open_heap(p.top) is .Some(h) {
+        Window_stop(mut p.runtimes[h.ix])
+        p.close_heap(h)
+    } else {
+        stop_document(mut p.host)
+    }
+}

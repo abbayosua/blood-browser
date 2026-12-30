@@ -1,0 +1,701 @@
+/// Native headed window: one live engine page rendered into a Blood `ui` window with tabs,
+/// navigation controls, address bar, find-in-page, zoom, bookmarks/history and page input
+/// forwarded to the DOM. Uses the same options as page commands, plus `--solve-turnstile`
+/// and `--window-x`/`--window-y`.
+namespace app
+
+const HEADED_TIMEOUT_MS: u64 = 30_000u64
+const HEADED_INPUT_MS: u64 = 30_000u64
+const HEADED_SETTLE_CAP_MS: u64 = 5_000u64
+
+@derive(Eq, Copy)
+priv enum LoadOutcome { Pending, Loaded, Failed, Stopped, TimedOut }
+
+priv fn headed_window_title(state: HeadedState) -> str {
+    let tab = state.tabs[state.active]
+    if !tab.title.is_empty() { "Blood Browser - ${tab.title}" }
+    else if !tab.url.is_empty() { "Blood Browser - ${tab.url}" }
+    else { "Blood Browser" }
+}
+
+priv fn headed_bitmap(mut page: web.Page, until: u64) -> Option<raster.Bitmap> {
+    page.host.deadline = until
+    page.host.snapshot_fonts(until)
+    let bm = page.screenshot(web.ShotOptions {}) catch { _ => return .None }
+    .Some(move bm)
+}
+
+/// A cheap fingerprint of the frame, used to skip uploading an unchanged repaint.
+priv fn headed_pixels_hash(px: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    if px.len() == 0u64 { return h }
+    let step = std.num.max(1u64, px.len() / 4096u64)
+    let i: u64 = 0u64
+    while i < px.len() {
+        h = (h ^ px[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += step
+    }
+    h
+}
+
+priv fn headed_upload(mut sh: ui.Window, mut state: HeadedState, move bm: raster.Bitmap, force: bool) -> bool {
+    let hash = headed_pixels_hash(bm.px.view_of())
+    let w = bm.w.to_f32() / state.backing
+    let h = bm.h.to_f32() / state.backing
+    if !force && hash == state.last_hash && w == state.page_w && h == state.page_h { return false }
+    let id = sh.replace_image(state.image, bm.px.view_of(), bm.w.to_u64(), bm.h.to_u64())
+    if id.is_none() { return false }
+    state.image = id
+    state.page_w = w
+    state.page_h = h
+    state.last_hash = hash
+    true
+}
+
+priv fn headed_repaint(mut page: web.Page, mut sh: ui.Window, mut state: HeadedState, force: bool) -> bool {
+    let until = web.deadline_in(HEADED_SETTLE_CAP_MS)
+    let bm = headed_bitmap(mut page, until) ?? return false
+    headed_upload(mut sh, mut state, move bm, force)
+}
+
+/// Size the engine viewport to the window's page area at the tab's zoom, returning true when
+/// the viewport changed.
+priv fn headed_fit(mut page: web.Page, mut state: HeadedState, force: bool) -> bool {
+    let (vw, vh) = headed_viewport_size(state)
+    let zoom = state.tabs[state.active].zoom
+    let css_w = headed_css(vw, zoom)
+    let css_h = headed_css(vh, zoom)
+    let z = (zoom.to_f32() / 100.0) * state.backing
+    if !force && page.host.view.size.w == css_w && page.host.view.size.h == css_h && page.host.o.scale == z {
+        return false
+    }
+    page.resize(css_w, css_h, z)
+    true
+}
+
+priv fn headed_input_ready(mut page: web.Page) -> bool {
+    let until = web.deadline_in(HEADED_INPUT_MS)
+    page.host.deadline = until
+    page.action_deadline = until
+    true
+}
+
+priv fn headed_load_start(mut page: web.Page, mut state: HeadedState, url: str, record: bool) -> u64 {
+    state.loading = true
+    state.load_url = url.clone()
+    state.load_record = record
+    state.stop_requested = false
+    state.status = "Loading ${headed_truncate(url, 60)}"
+    state.find_status = ""
+    let _ = headed_fit(mut page, mut state, false)
+    let until = web.deadline_in(HEADED_TIMEOUT_MS)
+    page.host.deadline = until
+    page.action_deadline = until
+    let _ = page.goto_timed(url, 1u64) catch {
+        web.LoadError { kind, message } => {
+            if kind is .Timeout { () }
+            else {
+                state.loading = false
+                state.status = "Error: $message"
+                state.address = state.tabs[state.active].url.clone()
+                return 0u64
+            }
+        }
+    }
+    until
+}
+
+priv fn headed_load_pump(mut page: web.Page, mut state: HeadedState, until: u64, settle_ms: u64) -> LoadOutcome {
+    if state.stop_requested {
+        state.stop_requested = false
+        page.stop()
+        return .Stopped
+    }
+    if std.perf.now_ns() >= until {
+        page.finish_document()
+        return .TimedOut
+    }
+    page.host.deadline = until
+    let phase = page.host.view.phase
+    let done = (phase is .Complete | .Failed) && (!page.host.o.scripts || page.host.view.scripts.loaded)
+    if !done {
+        let slice = std.num.min(until, web.deadline_in(HEADED_LOAD_SLICE_MS))
+        let _ = page.pump(slice)
+        if page.host.view.error is .Some(_) { return .Failed }
+        let after = page.host.view.phase
+        let done_now = (after is .Complete | .Failed) && (!page.host.o.scripts || page.host.view.scripts.loaded)
+        if !done_now { return .Pending }
+    }
+    if page.host.view.error is .Some(_) { return .Failed }
+    if page.host.view.phase is .Failed { return .Stopped }
+    let settle = std.num.min(settle_ms, HEADED_SETTLE_CAP_MS)
+    try { page.wait(.Settled, settle)? } catch { _ => () }
+    .Loaded
+}
+
+priv fn headed_load_commit(mut page: web.Page, mut sh: ui.Window, mut state: HeadedState, outcome: LoadOutcome) {
+    state.loading = false
+    state.stop_requested = false
+    if outcome is .Failed {
+        let message = match page.host.view.error {
+            .Some(e) => e.message.clone()
+            .None => "could not load the page"
+        }
+        state.status = "Error: $message"
+        state.address = state.tabs[state.active].url.clone()
+        try { page.wait(.Settled, 500u64)? } catch { _ => () }
+        let _ = headed_repaint(mut page, mut sh, mut state, true)
+        return
+    }
+    let loaded = page.loaded()
+    let title = page.title()
+    let final_url = if loaded.url.is_empty() { state.load_url.clone() } else { loaded.url.clone() }
+    if state.load_record {
+        headed_commit_tab(mut state.tabs[state.active], final_url.clone(), title.clone())
+    } else {
+        state.tabs[state.active].url = final_url.clone()
+        state.tabs[state.active].title = title.clone()
+        let at = state.tabs[state.active].at
+        if at < state.tabs[state.active].history.len() {
+            state.tabs[state.active].history[at] = final_url.clone()
+        }
+    }
+    state.load_url = final_url.clone()
+    state.address = final_url.clone()
+    state.suggestions.clear()
+    headed_note_history(mut state, final_url.clone())
+    if outcome is .Stopped {
+        state.status = "Stopped at ${headed_truncate(final_url, 60)}"
+    } else if outcome is .TimedOut {
+        state.status = "Timed out loading ${headed_truncate(final_url, 60)}"
+    } else if title.is_empty() {
+        state.status = "Loaded ${headed_truncate(final_url, 60)}"
+    } else {
+        state.status = "Loaded: ${headed_truncate(title, 60)}"
+    }
+    let _ = headed_fit(mut page, mut state, false)
+    let _ = headed_repaint(mut page, mut sh, mut state, true)
+    let _ = sh.set_title(headed_window_title(state))
+}
+
+priv fn headed_show_blank(mut page: web.Page, mut sh: ui.Window, mut state: HeadedState) {
+    let _ = page.set_content("", "about:blank")
+    let zoom = state.tabs[state.active].zoom
+    let _ = zoom
+    state.tabs[state.active].url = "about:blank"
+    state.tabs[state.active].title = ""
+    if state.tabs[state.active].history.is_empty() {
+        state.tabs[state.active].history.push("about:blank")
+        state.tabs[state.active].at = 0u64
+    } else if state.tabs[state.active].at < state.tabs[state.active].history.len() {
+        let at = state.tabs[state.active].at
+        state.tabs[state.active].history[at] = "about:blank"
+    }
+    state.address = "about:blank"
+    state.suggestions.clear()
+    state.loading = false
+    state.stop_requested = false
+    state.status = "New Tab"
+    let _ = headed_fit(mut page, mut state, false)
+    let _ = headed_repaint(mut page, mut sh, mut state, true)
+    let _ = sh.set_title("Blood Browser")
+}
+
+priv fn headed_after_action(mut page: web.Page, mut sh: ui.Window, mut state: HeadedState, settle_ms: u64) {
+    let loaded = page.loaded()
+    if !loaded.url.is_empty() && loaded.url != state.tabs[state.active].url {
+        let title = page.title()
+        headed_commit_tab(mut state.tabs[state.active], loaded.url.clone(), title)
+        state.address = loaded.url.clone()
+        state.suggestions.clear()
+        headed_note_history(mut state, loaded.url.clone())
+        let _ = sh.set_title(headed_window_title(state))
+        let settle = std.num.min(settle_ms, HEADED_SETTLE_CAP_MS)
+        try { page.wait(.Settled, settle)? } catch { _ => () }
+    } else {
+        let title = page.title()
+        if !title.is_empty() && title != state.tabs[state.active].title {
+            state.tabs[state.active].title = title.clone()
+            let _ = sh.set_title(headed_window_title(state))
+        }
+    }
+    let _ = headed_fit(mut page, mut state, false)
+    let _ = headed_repaint(mut page, mut sh, mut state, false)
+}
+
+priv fn headed_key_name(key: ui.KeyIn) -> str {
+    match key {
+        ui.KeyIn.Enter => "Enter"
+        ui.KeyIn.Tab => "Tab"
+        ui.KeyIn.Escape => "Escape"
+        ui.KeyIn.Backspace => "Backspace"
+        ui.KeyIn.Space => "Space"
+        ui.KeyIn.Delete => "Delete"
+        ui.KeyIn.Home => "Home"
+        ui.KeyIn.End => "End"
+        ui.KeyIn.PageUp => "PageUp"
+        ui.KeyIn.PageDown => "PageDown"
+        ui.KeyIn.Left => "ArrowLeft"
+        ui.KeyIn.Right => "ArrowRight"
+        ui.KeyIn.Up => "ArrowUp"
+        ui.KeyIn.Down => "ArrowDown"
+        ui.KeyIn.F { n } => "F$n"
+        ui.KeyIn.Char { ch } => std.text.from_scalar(ch)
+        _ => ""
+    }
+}
+
+priv fn headed_copy(mut page: web.Page, mut sh: ui.Window, mut state: HeadedState) -> bool {
+    let text = page.evaluate("(window.getSelection && window.getSelection().toString()) || ''") catch { _ => return false }
+    let parsed = std.json.Value.parse(text) ?? .Null
+    let value = parsed.as_str() ?? ""
+    if value.is_empty() { return false }
+    let _ = sh.clipboard_write(value)
+    let js = "navigator.clipboard.writeText(${std.json.encode<str>(value)}).catch(function(){})"
+    try { page.evaluate(js)? } catch { _ => () }
+    state.status = "Copied ${value.len} characters"
+    true
+}
+
+priv fn headed_paste(mut page: web.Page, mut sh: ui.Window, mut state: HeadedState) {
+    let clip = sh.clipboard_read() ?? ""
+    if clip.is_empty() { state.status = "Clipboard is empty"; return }
+    let js = "navigator.clipboard.writeText(${std.json.encode<str>(clip)}).catch(function(){})"
+    try { page.evaluate(js)? } catch { _ => () }
+    try { page.press("Meta+v")? } catch { _ => () }
+    state.status = "Pasted ${clip.len} characters"
+}
+
+priv fn headed_send_key(mut page: web.Page, mut sh: ui.Window, mut state: HeadedState, key: ui.KeyIn, mods: ui.Mods) {
+    if mods.cmd || mods.ctrl {
+        match key {
+            ui.KeyIn.Char { ch } => {
+                match ch {
+                    'c' => { let _ = headed_copy(mut page, mut sh, mut state) }
+                    'x' => { if headed_copy(mut page, mut sh, mut state) { try { page.press("Meta+x")? } catch { _ => () } } }
+                    'v' => headed_paste(mut page, mut sh, mut state)
+                    'a' => {
+                        let name = if mods.cmd { "Meta+a" } else { "Control+a" }
+                        try { page.press(name)? } catch { _ => () }
+                    }
+                    'z' => {
+                        let name = if mods.shift { "Meta+Shift+z" } else { "Meta+z" }
+                        try { page.press(name)? } catch { _ => () }
+                    }
+                    'y' => { try { page.press("Meta+y")? } catch { _ => () } }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+        return
+    }
+    if mods.opt {
+        match key {
+            ui.KeyIn.Char { ch } => {
+                let name = "Alt+${std.text.from_scalar(ch)}"
+                try { page.press(name)? } catch { _ => () }
+            }
+            _ => ()
+        }
+        return
+    }
+    match key {
+        ui.KeyIn.Char { ch } => {
+            let text = std.text.from_scalar(ch)
+            try { page.type_focused(text)? } catch { web.LoadError { message, .. } => state.status = "Input: $message" }
+        }
+        _ => {
+            let name = headed_key_name(key)
+            if name != "" {
+                try { page.press(name)? } catch { web.LoadError { message, .. } => state.status = "Input: $message" }
+            }
+        }
+    }
+}
+
+priv fn headed_count_matches(mut page: web.Page, query: str) -> u64 {
+    let q = std.json.encode<str>(query)
+    let js = "(function(){var q=$q.toLowerCase();var t=(document.body?(document.body.innerText||document.body.textContent||''):'').toLowerCase();if(!q)return 0;var n=0,i=0;while(true){var k=t.indexOf(q,i);if(k<0)break;n++;i=k+Math.max(1,q.length);}return n;})()"
+    let text = page.evaluate(js) catch { _ => return 0u64 }
+    let n: u64 = std.num.parse_u64(text.trim()) catch { _ => 0u64 }
+    n
+}
+
+priv fn headed_find_next(mut page: web.Page, query: str, backwards: bool) -> bool {
+    let q = std.json.encode<str>(query)
+    let back = if backwards { "true" } else { "false" }
+    let js = "(function(){var ok=window.find($q,false,$back,true);if(ok){var s=window.getSelection?window.getSelection():null;if(s&&s.rangeCount>0){var r=s.getRangeAt(0).getBoundingClientRect();if(r.top<0||r.bottom>window.innerHeight){window.scrollBy(0,r.top-Math.floor(window.innerHeight/3));}}}return ok;})()"
+    let text = page.evaluate(js) catch { _ => return false }
+    text.trim() == "true"
+}
+
+priv fn headed_save_path(name: str) -> str {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let dir = "${home}/Downloads"
+    let exists: bool = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if exists { "${dir}/$name" } else { "${home}/$name" }
+}
+
+priv fn headed_print(mut page: web.Page, mut state: HeadedState, job: Job) {
+    let path = headed_save_path("blood-print.pdf")
+    let out = print_page(mut page, job.clone(), web.deadline_in(15_000u64))
+    if !out.ok() {
+        state.status = "Print failed: ${out.message}"
+        return
+    }
+    let ok: bool = try {
+        std.sys.Fs.write(path.clone(), move out.body)?
+        true
+    } catch { _ => false }
+    state.status = if ok { "Printed to $path" } else { "Could not write $path" }
+}
+
+priv fn headed_save_page(mut page: web.Page, mut state: HeadedState) {
+    let path = headed_save_path("blood-page.html")
+    let html = page.html()
+    let ok: bool = try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(html))?
+        true
+    } catch { _ => false }
+    state.status = if ok { "Saved $path" } else { "Could not write $path" }
+}
+
+priv fn headed_do_action(
+    mut page: web.Page,
+    mut sh: ui.Window,
+    mut state: HeadedState,
+    move act: HeadedAction,
+    load_until: u64,
+    job: Job,
+) -> u64 {
+    let zoom = state.tabs[state.active].zoom
+    match move act {
+        HeadedAction.Navigate { url } => {
+            let target = if url.is_empty() { state.tabs[state.active].url.clone() } else { move url }
+            if target == "about:blank" {
+                headed_show_blank(mut page, mut sh, mut state)
+                return load_until
+            }
+            return headed_load_start(mut page, mut state, target, true)
+        }
+        HeadedAction.Back => {
+            if headed_step_history(mut state.tabs[state.active], -1) is .Some(url) {
+                state.address = url.clone()
+                state.suggestions.clear()
+                return headed_load_start(mut page, mut state, move url, false)
+            }
+            state.status = "No previous page"
+        }
+        HeadedAction.Forward => {
+            if headed_step_history(mut state.tabs[state.active], 1) is .Some(url) {
+                state.address = url.clone()
+                state.suggestions.clear()
+                return headed_load_start(mut page, mut state, move url, false)
+            }
+            state.status = "No next page"
+        }
+        HeadedAction.Reload => {
+            let url = state.tabs[state.active].url.clone()
+            if url == "about:blank" {
+                headed_show_blank(mut page, mut sh, mut state)
+                return load_until
+            }
+            return headed_load_start(mut page, mut state, url, false)
+        }
+        HeadedAction.NewTab => {
+            if state.tabs.len() < HEADED_MAX_TABS {
+                state.tabs.push(HeadedTab.new("about:blank"))
+                state.active = state.tabs.len() - 1u64
+                state.address = "about:blank"
+                state.suggestions.clear()
+                headed_show_blank(mut page, mut sh, mut state)
+            }
+        }
+        HeadedAction.SwitchTab { ix } => {
+            if ix < state.tabs.len() && ix != state.active {
+                state.active = ix
+                let url = state.tabs[ix].url.clone()
+                state.address = url.clone()
+                state.suggestions.clear()
+                state.find_status = ""
+                if url == "about:blank" {
+                    headed_show_blank(mut page, mut sh, mut state)
+                } else {
+                    return headed_load_start(mut page, mut state, url, false)
+                }
+            }
+        }
+        HeadedAction.CloseTab { ix } => {
+            if state.tabs.len() <= 1 {
+                state.quit = true
+                return load_until
+            }
+            if ix < state.tabs.len() {
+                let _ = state.tabs.remove(ix)
+                if state.active >= state.tabs.len() { state.active = state.tabs.len() - 1u64 }
+                else if ix < state.active { state.active -= 1u64 }
+                let url = state.tabs[state.active].url.clone()
+                state.address = url.clone()
+                state.suggestions.clear()
+                if url == "about:blank" {
+                    headed_show_blank(mut page, mut sh, mut state)
+                } else {
+                    return headed_load_start(mut page, mut state, url, false)
+                }
+            }
+        }
+        HeadedAction.Find { text, forward, fresh } => {
+            let _ = fresh
+            if state.loading { return load_until }
+            let q = text.trim()
+            if q.is_empty() {
+                state.find_status = ""
+                return load_until
+            }
+            let count = headed_count_matches(mut page, q)
+            if count == 0 {
+                state.find_status = "No matches"
+            } else {
+                let _ = headed_find_next(mut page, q, !forward)
+                state.find_status = "${count} matches"
+            }
+            let _ = headed_repaint(mut page, mut sh, mut state, false)
+        }
+        HeadedAction.ZoomIn => {
+            state.tabs[state.active].zoom = headed_zoom_clamp(state.tabs[state.active].zoom + HEADED_ZOOM_STEP)
+            let z = state.tabs[state.active].zoom
+            let _ = headed_fit(mut page, mut state, true)
+            let _ = headed_repaint(mut page, mut sh, mut state, true)
+            state.status = "Zoom ${z}%"
+        }
+        HeadedAction.ZoomOut => {
+            state.tabs[state.active].zoom = headed_zoom_clamp(state.tabs[state.active].zoom - HEADED_ZOOM_STEP)
+            let z = state.tabs[state.active].zoom
+            let _ = headed_fit(mut page, mut state, true)
+            let _ = headed_repaint(mut page, mut sh, mut state, true)
+            state.status = "Zoom ${z}%"
+        }
+        HeadedAction.ZoomReset => {
+            state.tabs[state.active].zoom = 100i32
+            let _ = headed_fit(mut page, mut state, true)
+            let _ = headed_repaint(mut page, mut sh, mut state, true)
+            state.status = "Zoom 100%"
+        }
+        HeadedAction.Print => {
+            if !state.loading {
+                headed_print(mut page, mut state, job.clone())
+                let _ = headed_fit(mut page, mut state, false)
+                let _ = headed_repaint(mut page, mut sh, mut state, true)
+            }
+        }
+        HeadedAction.SavePage => {
+            if !state.loading {
+                headed_save_page(mut page, mut state)
+            }
+        }
+        HeadedAction.Cookies => {
+            let list = page.all_cookies()
+            state.cookies.clear()
+            for c in list {
+                state.cookies.push("${c.name}=${headed_truncate(c.value, 40)}  [${c.domain}${c.path}]")
+            }
+            state.show_settings = true
+            state.show_history = false
+            state.show_bookmarks = false
+            state.status = "${state.cookies.len()} cookies"
+        }
+        HeadedAction.Hover { x, y } => {
+            if state.loading { return load_until }
+            let _ = headed_input_ready(mut page)
+            try { page.hover_at(headed_css(x, zoom), headed_css(y, zoom))? } catch { _ => () }
+            headed_after_action(mut page, mut sh, mut state, job.settle_ms)
+        }
+        HeadedAction.Wheel { x, y, dx, dy } => {
+            if state.loading { return load_until }
+            let _ = headed_input_ready(mut page)
+            try { page.scroll_at(headed_css(x, zoom), headed_css(y, zoom), headed_css(dx, zoom), headed_css(dy, zoom))? } catch { _ => () }
+            headed_after_action(mut page, mut sh, mut state, job.settle_ms)
+        }
+        HeadedAction.Click { x, y, clicks } => {
+            if state.loading { return load_until }
+            let _ = headed_input_ready(mut page)
+            let cx = headed_css(x, zoom)
+            let cy = headed_css(y, zoom)
+            if clicks >= 2u32 {
+                try { page.double_click_at(cx, cy)? } catch { web.LoadError { message, .. } => state.status = "Click: $message" }
+            } else {
+                try { page.click_at(cx, cy)? } catch { web.LoadError { message, .. } => state.status = "Click: $message" }
+            }
+            headed_after_action(mut page, mut sh, mut state, job.settle_ms)
+        }
+        HeadedAction.Drag { x, y, to_x, to_y } => {
+            if state.loading { return load_until }
+            let _ = headed_input_ready(mut page)
+            try { page.drag_at(headed_css(x, zoom), headed_css(y, zoom), headed_css(to_x, zoom), headed_css(to_y, zoom))? }
+            catch { web.LoadError { message, .. } => state.status = "Drag: $message" }
+            headed_after_action(mut page, mut sh, mut state, job.settle_ms)
+        }
+        HeadedAction.Key { key, mods, repeat } => {
+            let _ = repeat
+            if state.loading { return load_until }
+            let _ = headed_input_ready(mut page)
+            headed_send_key(mut page, mut sh, mut state, key, mods)
+            headed_after_action(mut page, mut sh, mut state, job.settle_ms)
+        }
+        HeadedAction.Text { text } => {
+            if state.loading { return load_until }
+            let _ = headed_input_ready(mut page)
+            try { page.type_focused(move text)? } catch { web.LoadError { message, .. } => state.status = "Input: $message" }
+            headed_after_action(mut page, mut sh, mut state, job.settle_ms)
+        }
+    }
+    load_until
+}
+
+pub fn open_command(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks } fails { ApiError, cli.Usage, std.sys.IoError } {
+    let win_x: Option<f32> = .None
+    let win_y: Option<f32> = .None
+    let clean: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1u64
+        if a == "--window-x" || a == "--window-y" {
+            if i >= args.len() { fail bad("$a needs a number") }
+            let n = parse_coord(args[i]) ?? fail bad("$a needs a number")
+            if a == "--window-x" { win_x = .Some(n) } else { win_y = .Some(n) }
+            i += 1u64
+            continue
+        }
+        clean.push(a)
+    }
+    let b = parse_batch(.Screenshot, clean)?
+    if b.urls.len() != 1 || b.urls[0] == "" { fail bad("open needs one URL") }
+    let job = b.job.clone()
+    let initial = b.urls[0].clone()
+    let config = net_config(job.clone()) catch {
+        web.LoadError { kind, message } => {
+            std.sys.Stdio.eprintln("blood-browser: page 1: ${fail_code(fail_kind(kind))}: $message")
+            return page_exit(fail_kind(kind))
+        }
+    }
+    let win_w = job.width.to_f32() + 2.0 * HEADED_PAD
+    let win_h = job.height.to_f32() + 2.0 * HEADED_PAD + HEADED_TAB_H + HEADED_BAR_H + HEADED_STATUS_H + 3.0 * HEADED_GAP
+    let code = net.with_io_prepared(config, { =>
+        let start = std.perf.now_ns()
+        let ua = css.UaCache.parse()
+        (move ua, (std.perf.now_ns() - start) / 1000u64)
+    }, { move io, move prepared =>
+        let (ua, _parse_us) = move prepared
+        let cache = web.WorkerFonts.new(false)
+        cache.prime(move ua)
+        let page = web.Page.open(move io, page_options(job.clone()))
+        page.host.tools.agent = job.user_agent.clone()
+        page.host.borrow_fonts(mut cache)
+        let start_hidden = win_x is .Some(_) || win_y is .Some(_)
+        let mode = ui.SurfaceMode.Standard {
+            start_hidden: start_hidden
+            unified_toolbar: false
+            tabbed: true
+            min_w_pt: HEADED_MIN_W
+            min_h_pt: HEADED_MIN_H
+        }
+        let sh = ui.Window.open(win_w, win_h, "Blood Browser", ui.tokens.Theme.Dark, move mode)
+        if !sh.is_open() {
+            page.close()
+            return 2u8
+        }
+        let display = sh.window_display()
+        let backing: f32 = match display {
+            .Some(m) => if m.scale > 0.01 { m.scale } else { 1.0 }
+            .None => 1.0f32
+        }
+        if start_hidden {
+            let cur = sh.panel_origin() ?? (0.0, 0.0)
+            let px = win_x ?? cur.0
+            let py = win_y ?? cur.1
+            let _ = sh.set_panel_origin(px, py)
+            sh.set_visible(true)
+        }
+        defer sh.close()
+        let tabs: Vec<HeadedTab> = []
+        tabs.push(HeadedTab.new(initial.clone()))
+        let state = HeadedState {
+            tabs: move tabs
+            active: 0u64
+            address: initial.clone()
+            win_w: win_w
+            win_h: win_h
+            backing: backing
+            status: "Loading ${headed_truncate(initial, 60)}"
+            loading: true
+            load_url: initial.clone()
+            load_record: true
+        }
+        let scene = ui.Scene.new<HeadedMsg>(win_w, win_h)
+        let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let text = ui.OutlineText {}
+        let load_until = if job.html is .Some(markup) {
+            let _ = page.set_content(markup, initial.clone())
+            state.loading = false
+            state.status = "Loaded ${headed_truncate(initial, 60)}"
+            let _ = headed_fit(mut page, mut state, false)
+            let _ = headed_repaint(mut page, mut sh, mut state, true)
+            std.perf.now_ns()
+        } else if initial == "about:blank" {
+            headed_show_blank(mut page, mut sh, mut state)
+            std.perf.now_ns()
+        } else {
+            headed_load_start(mut page, mut state, initial.clone(), true)
+        }
+        let live_due = std.perf.now_ns() + HEADED_LIVE_MS * 1_000_000u64
+        let running = true
+        while running && sh.is_open() {
+            let vp = ui.Scene.vp(scene)
+            if vp.w > 0.0 && vp.h > 0.0 && (vp.w != state.win_w || vp.h != state.win_h) {
+                state.win_w = vp.w
+                state.win_h = vp.h
+                if !state.loading {
+                    let _ = headed_fit(mut page, mut state, false)
+                    let _ = headed_repaint(mut page, mut sh, mut state, false)
+                }
+            }
+            while !state.actions.is_empty() {
+                let act = state.actions.remove(0) ?? break
+                if state.quit { break }
+                load_until = headed_do_action(mut page, mut sh, mut state, move act, load_until, job.clone())
+            }
+            if state.loading && !state.quit {
+                let outcome = headed_load_pump(mut page, mut state, load_until, job.settle_ms)
+                if !(outcome is LoadOutcome.Pending) {
+                    headed_load_commit(mut page, mut sh, mut state, outcome)
+                }
+            }
+            let now = std.perf.now_ns()
+            if !state.loading && now >= live_due && !state.quit {
+                live_due = now + HEADED_LIVE_MS * 1_000_000u64
+                let _ = headed_fit(mut page, mut state, false)
+                let _ = headed_repaint(mut page, mut sh, mut state, false)
+            }
+            let kind = scene.step_host_with(state, mut sh, headed_draw)
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || scene.wants_frame() {
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+            }
+            let wait_ms = if state.loading { HEADED_LOAD_POLL_MS } else { HEADED_POLL_MS }
+            let alive = sh.poll_inputs_with(wait_ms, mut ev, mut scene, mut state, text, headed_draw, headed_on)
+            if !alive { running = false }
+            if state.quit { running = false }
+        }
+        let _ = page.host.return_fonts(mut cache)
+        page.close()
+        0u8
+    })
+    move code
+}
+
+priv fn parse_coord(text: str) -> Option<f32> {
+    let v: f64 = 0.0
+    try { v = std.num.parse_f64(text)? } catch { _ => return .None }
+    .Some(v.to_f32())
+}

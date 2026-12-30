@@ -10,10 +10,10 @@ test "portable local font types and navigator identity" {
     let rt = js.Runtime.new()?
     defer rt.close()
     assert "Mozilla/${NavigatorID_app_version(rt)}" == net.DEFAULT_USER_AGENT
-    if std.os.target() is .MacOs {
-        assert net.DEFAULT_PLATFORM == "MacIntel"
-        assert net.DEFAULT_USER_AGENT.contains("Macintosh")
-    }
+    assert net.DEFAULT_PLATFORM == "MacIntel"
+    assert net.DEFAULT_USER_AGENT.contains("Macintosh") && net.DEFAULT_USER_AGENT.contains("Safari/605.1.15")
+    assert !net.DEFAULT_USER_AGENT.contains("Chrome/") && !net.DEFAULT_USER_AGENT.contains("blood-browser")
+    assert NavigatorID_vendor() == "Apple Computer, Inc."
 }
 
 test "load need not wait for system font layout unless layout can start a load" {

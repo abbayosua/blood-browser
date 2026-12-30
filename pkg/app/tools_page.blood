@@ -18,6 +18,8 @@ priv struct ToolPage {
     file: bool = false
     masks: Vec<str> = []
     waiting: Option<(u32,js.Root)> = .None
+    solve_clicks: u64 = 0
+    solve_until: u64 = 0
 }
 
 priv fn tool_enter(mut c:Cdp,mut p:web.Page,v:std.json.Value) {
@@ -44,6 +46,8 @@ priv fn tool_enter(mut c:Cdp,mut p:web.Page,v:std.json.Value) {
     c.tools.acted = false
     c.tools.ready = 0
     c.tools.replay = ""
+    c.tools.solve_clicks = 0
+    c.tools.solve_until = 0
 }
 
 priv fn tool_send(mut c:Cdp,result:ToolResult) {
@@ -100,11 +104,51 @@ priv fn tool_short(text:str,n:u64) -> str {
     "${text[..text.floor_char_boundary(n)]}…"
 }
 
+priv fn tool_turnstile_state(mut c:Cdp, mut p:web.Page) -> std.json.Value {
+    let args = std.json.Value.parse("{\"expression\":${q(TURNSTILE_STATE)}}") ?? return .Null
+    let answer = tool_eval(mut c, mut p, 0, args) catch { _ => return .Null }
+    if answer is .Some(r) { return std.json.Value.parse(r.text) ?? .Null }
+    .Null
+}
+
+priv fn tool_turnstile(mut c:Cdp, mut p:web.Page) -> Option<ToolResult> fails { DriverError } {
+    let state = tool_turnstile_state(mut c, mut p)
+    if !turnstile_present(state) {
+        if c.tools.solve_clicks == 0 {
+            if c.tools.solve_until == 0 { c.tools.solve_until = web.deadline_in(5000) }
+            if std.perf.now_ns() < c.tools.solve_until {
+                c.tools.ready = web.deadline_in(200)
+                return .None
+            }
+            return .Some(tool_bad("No Cloudflare Turnstile challenge found."))
+        }
+        return .Some(ToolResult { text:"Cloudflare Turnstile cleared." })
+    }
+    let has_box = state_flag(state, "box")
+    if has_box {
+        if c.tools.solve_clicks >= 3 { return .Some(tool_bad("Cloudflare Turnstile is still present after 3 clicks.")) }
+        let x = state_number(state, "x") + 27.0
+        let y = state_number(state, "y") + 26.0
+        for kind in ["mouseMoved","mousePressed","mouseReleased"] {
+            let msg = "{\"type\":\"$kind\",\"x\":${num(x)},\"y\":${num(y)},\"button\":\"left\",\"clickCount\":1}"
+            mouse_command(mut c, mut p, std.json.Value.parse(msg) ?? .Null) catch { _ => return .Some(tool_bad("Could not click the Turnstile checkbox.")) }
+        }
+        c.tools.solve_clicks += 1
+        c.tools.ready = web.deadline_in(700)
+        return .None
+    }
+    if c.tools.solve_until == 0 { c.tools.solve_until = web.deadline_in(5000) }
+    if std.perf.now_ns() >= c.tools.solve_until { return .Some(tool_bad("Cloudflare Turnstile widget did not appear.")) }
+    c.tools.ready = web.deadline_in(250)
+    .None
+}
+
 priv fn tool_step(mut c:Cdp,mut p:web.Page) -> Option<ToolResult> needs { std.tasks.Tasks } fails { DriverError } {
     let name = c.tools.name.clone()
     if c.tools.navigation_error != "" {
         return .Some(tool_bad("Navigation failed: ${c.tools.navigation_error}. Check the URL, server and network policy."))
     }
+    if name == "solve_turnstile" { return tool_turnstile(mut c, mut p)? }
     if c.tools.acted {
         if c.nav.is_some() || c.frames[0].loading || !c.downloads.is_empty() { return .None }
         if c.tools.file { return .Some(ToolResult { text:"Download requested. Check the configured download folder." }) }

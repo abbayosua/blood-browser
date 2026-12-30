@@ -163,7 +163,7 @@ priv fn page_options(job: Job) -> web.PageOptions {
         random_seed: job.seed.clone(), fixed_font: job.fixed_font.clone()
         width: size.w, height: size.h, scale: if job.what is .Pdf { 1.0 } else { job.scale.to_f32() }
         dark: job.dark, lcd_text: job.lcd_text, reduced_motion: job.reduced_motion, print: job.print_media || job.what is .Pdf, scripts: job.scripts
-        observe_wait: !job.actions.is_empty() || job.advance_ms != 0 || job.delay_ms != 0 || !job.wait_function.is_empty() || !job.wait_selector.is_empty()
+        observe_wait: !job.actions.is_empty() || job.advance_ms != 0 || job.delay_ms != 0 || job.solve_turnstile || !job.wait_function.is_empty() || !job.wait_selector.is_empty()
         settle_ms: job.settle_ms, timings: job.timings, visuals: shot || probing, load_lazy: job.full_page || job.clip.is_some() || !job.selector.is_empty() || !job.actions.is_empty() || job.what is .Pdf, styles: job.scripts || !(job.what is .Html | .Metadata)
     }
 }
@@ -182,6 +182,14 @@ priv fn work(mut page: web.Page, job: Job, timezone: str) -> Output needs { std.
         // What has loaded so far is still worth showing.
         web.LoadError { kind, message } if kind is .Timeout => { page.host.note(message); page.finish_document() }
         web.LoadError { kind, message } => fail web.LoadError { kind, message }
+    }
+    if !page.host.unsettled && job.solve_turnstile && job.scripts && left(until) > 0 {
+        if solve_turnstile(mut page, left(until)) {
+            page.wait(.Settled, left(until)) catch {
+                web.LoadError { kind, message } if kind is .Timeout => page.host.note(message)
+                web.LoadError { kind, message } => fail web.LoadError { kind, message }
+            }
+        }
     }
     if !page.host.unsettled && !job.wait_selector.is_empty() { page.wait(.Selector(job.wait_selector.clone()), left(until))? }
     if !page.host.unsettled && !job.wait_function.is_empty() { page.wait(.Function(job.wait_function.clone()), left(until))? }

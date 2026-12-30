@@ -190,6 +190,7 @@ test "worker clones geometry references, resizable buffers and absent error mess
 test "worker UA hints match the window without exposing XHR document attributes" {
     let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
     defer p.close()
+    p.host.tools.client_hints = std.json.Value.parse("{\"brands\":[{\"brand\":\"Test browser\",\"version\":\"1\"}],\"fullVersionList\":[{\"brand\":\"Test browser\",\"version\":\"1\"}]}") ?? .Null
     let _ = p.set_content("<p>hi","https://a.test/p")
     let _ = p.evaluate("var url=URL.createObjectURL(new Blob([\"navigator.userAgentData.getHighEntropyValues(['fullVersionList']).then(x=>postMessage([x.fullVersionList[0].brand,'responseXML' in XMLHttpRequest.prototype]))\"],{type:'text/javascript'})),w=new Worker(url),hit; w.onmessage=e=>hit=e.data")?
     assert worker_wait(mut p,"hit && hit[0]===navigator.userAgentData.brands[0].brand && !hit[1] && !navigator.windowControlsOverlay.visible && navigator.windowControlsOverlay.getTitlebarAreaRect().width===0")

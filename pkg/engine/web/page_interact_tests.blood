@@ -1,0 +1,64 @@
+namespace web
+
+priv fn interact_page(markup: str) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: 400.0, height: 300.0 })
+    let _ = p.set_content(markup, "https://interact.test/")
+    move p
+}
+
+test "resize changes the viewport, reaches scripts and the screenshot" {
+    let p = interact_page("<style>body{margin:0;background:#fff}</style><div id=w></div><script>window.log=[];window.log.push(innerWidth+'x'+innerHeight);addEventListener('resize',()=>window.log.push(innerWidth+'x'+innerHeight));</script>")?
+    defer p.close()
+    let before = p.screenshot(ShotOptions {})?
+    assert before.w == 400u32 && before.h == 300u32
+    p.resize(640.0, 480.0, 1.0)
+    let after = p.screenshot(ShotOptions {})?
+    assert after.w == 640u32 && after.h == 480u32
+    assert p.evaluate("log.join(',')")? == "\"400x300,640x480\""
+    assert p.evaluate("document.getElementById('w').getBoundingClientRect().width")? == "640"
+}
+
+test "resize scales the output pixels" {
+    let p = interact_page("<style>body{margin:0;background:#fff}</style>hello")?
+    defer p.close()
+    p.resize(320.0, 240.0, 2.0)
+    let shot = p.screenshot(ShotOptions {})?
+    assert shot.w == 640u32 && shot.h == 480u32
+    assert p.evaluate("innerWidth+'x'+innerHeight+'@'+devicePixelRatio")? == "\"320x240@2\""
+}
+
+test "type_focused types into the focused field" {
+    let p = interact_page("<input id=x>")?
+    defer p.close()
+    let _ = p.evaluate("x.focus()")?
+    p.type_focused("hello")?
+    assert p.evaluate("x.value")? == "\"hello\""
+    p.press("Backspace")?
+    assert p.evaluate("x.value")? == "\"hell\""
+    p.type_focused("!")?
+    assert p.evaluate("x.value")? == "\"hell!\"" 
+}
+
+test "a click changes the page and the next screenshot shows it" {
+    let p = interact_page("<style>#b{position:absolute;left:0;top:0;width:100px;height:50px;background:#000000;border:0;margin:0;padding:0}</style><button id=b onclick=\"this.style.background='#ffffff'\">x</button>")?
+    defer p.close()
+    let before = p.screenshot(ShotOptions {})?
+    let at = (10u64 * before.w.to_u64() + 10u64) * 4u64
+    assert before.px[at] == 0u8 && before.px[at + 1u64] == 0u8 && before.px[at + 2u64] == 0u8
+    p.click_at(10.0, 10.0)?
+    assert p.evaluate("document.getElementById('b').style.background")? == "\"rgb(255, 255, 255)\""
+    let after = p.screenshot(ShotOptions {})?
+    assert after.px[at] == 255u8 && after.px[at + 1u64] == 255u8 && after.px[at + 2u64] == 255u8
+}
+
+test "wheel scrolling moves the page and shows in the next screenshot" {
+    let p = interact_page("<style>body{margin:0}</style><div style='height:200px;background:#000000'></div><div style='height:2000px;background:#ffffff'></div>")?
+    defer p.close()
+    let before = p.screenshot(ShotOptions {})?
+    let at = (10u64 * before.w.to_u64() + 10u64) * 4u64
+    assert before.px[at] == 0u8
+    p.scroll_at(50.0, 50.0, 0.0, 400.0)?
+    assert p.evaluate("String(window.scrollY)")? == "\"400\""
+    let after = p.screenshot(ShotOptions {})?
+    assert after.px[at] == 255u8
+}

@@ -1,0 +1,316 @@
+/// Data and pure logic for the headed browser window: tabs, history, zoom, address
+/// suggestions and the message/action vocabulary shared by the drawing code and the
+/// page-driving loop.
+namespace app
+
+pub const HEADED_PAD: f32 = 4.0
+pub const HEADED_TAB_H: f32 = 26.0
+pub const HEADED_BAR_H: f32 = 30.0
+pub const HEADED_FIND_H: f32 = 28.0
+pub const HEADED_STATUS_H: f32 = 18.0
+pub const HEADED_ROW_H: f32 = 22.0
+pub const HEADED_PANEL_H: f32 = 132.0
+pub const HEADED_GAP: f32 = 4.0
+pub const HEADED_MIN_W: f32 = 480.0
+pub const HEADED_MIN_H: f32 = 320.0
+pub const HEADED_MAX_TABS: u64 = 12
+pub const HEADED_HISTORY_MAX: u64 = 200
+pub const HEADED_TITLE_MAX: u64 = 26
+pub const HEADED_SUGGEST_MAX: u64 = 5
+pub const HEADED_POLL_MS: u64 = 16
+pub const HEADED_LOAD_POLL_MS: u64 = 4
+pub const HEADED_LOAD_SLICE_MS: u64 = 8
+pub const HEADED_HOVER_MS: u64 = 150
+pub const HEADED_LIVE_MS: u64 = 1000
+pub const HEADED_ZOOM_MIN: i32 = 50
+pub const HEADED_ZOOM_MAX: i32 = 200
+pub const HEADED_ZOOM_STEP: i32 = 10
+pub const HEADED_DRAG_PX: f32 = 4.0
+
+/// One tab: where it is, its own back/forward list and its zoom.
+pub struct HeadedTab {
+    pub url: str = "about:blank"
+    pub title: str = ""
+    pub history: Vec<str> = Vec.new<str>()
+    pub at: u64 = 0
+    pub zoom: i32 = 100
+}
+
+pub fn HeadedTab.new(url: str) -> HeadedTab {
+    let history: Vec<str> = [url.clone()]
+    HeadedTab { url: url.clone(), title: "", history: move history, at: 0, zoom: 100 }
+}
+
+/// One saved address.
+pub struct HeadedBookmark {
+    pub url: str
+    pub title: str = ""
+}
+
+/// A request from the UI to the page-driving loop, in the order it happened.
+pub enum HeadedAction {
+    Navigate { url: str }
+    Back
+    Forward
+    Reload
+    NewTab
+    SwitchTab { ix: u64 }
+    CloseTab { ix: u64 }
+    Find { text: str, forward: bool, fresh: bool }
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    Print
+    SavePage
+    Hover { x: f32, y: f32 }
+    Wheel { x: f32, y: f32, dx: f32, dy: f32 }
+    Cookies
+    Click { x: f32, y: f32, clicks: u32 }
+    Drag { x: f32, y: f32, to_x: f32, to_y: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
+    Text { text: str }
+}
+
+pub enum HeadedMsg {
+    None
+    Address { text: str }
+    Find { text: str }
+    Go
+    Back
+    Forward
+    Reload
+    Stop
+    FocusAddress
+    NewTab
+    SwitchTab { ix: u64 }
+    CloseTab { ix: u64 }
+    AcceptSuggestion
+    OpenSuggestion { ix: u64 }
+    ToggleFind
+    FindNext
+    FindPrev
+    FindClose
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    Bookmark
+    ToggleHistory
+    ToggleBookmarks
+    ToggleSettings
+    OpenHistory { ix: u64 }
+    OpenBookmark { ix: u64 }
+    RemoveBookmark { ix: u64 }
+    ClearHistory
+    ClearBookmarks
+    ShowCookies
+    Print
+    SavePage
+    PageDown { x: f32, y: f32, clicks: u32 }
+    PageMove { x: f32, y: f32 }
+    PageUp { x: f32, y: f32 }
+    PageHover { x: f32, y: f32 }
+    PageWheel { x: f32, y: f32, dx: f32, dy: f32 }
+    PageKey { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
+    PageText { text: str }
+    Quit
+}
+
+pub struct HeadedState {
+    pub tabs: Vec<HeadedTab>
+    pub active: u64 = 0
+    pub address: str = ""
+    pub find_text: str = ""
+    pub history: Vec<str> = Vec.new<str>()
+    pub bookmarks: Vec<HeadedBookmark> = Vec.new<HeadedBookmark>()
+    pub suggestions: Vec<str> = Vec.new<str>()
+    pub cookies: Vec<str> = Vec.new<str>()
+    pub show_find: bool = false
+    pub show_history: bool = false
+    pub show_bookmarks: bool = false
+    pub show_settings: bool = false
+    pub find_status: str = ""
+    pub status: str = ""
+    pub loading: bool = false
+    pub load_url: str = ""
+    pub load_record: bool = true
+    pub stop_requested: bool = false
+    pub win_w: f32 = 0.0
+    pub win_h: f32 = 0.0
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub page_w: f32 = 0.0
+    pub page_h: f32 = 0.0
+    pub backing: f32 = 1.0
+    pub last_hash: u64 = 0
+    pub pressed: bool = false
+    pub press_x: f32 = 0.0
+    pub press_y: f32 = 0.0
+    pub press_clicks: u32 = 0
+    pub pointer_x: f32 = 0.0
+    pub pointer_y: f32 = 0.0
+    pub hover_due_ns: u64 = 0
+    pub actions: Vec<HeadedAction> = Vec.new<HeadedAction>()
+    pub quit: bool = false
+}
+
+pub fn headed_lower(s: str) -> str {
+    base.own(s).ascii_lower_str()
+}
+
+/// `text` cut to at most `max` bytes plus an ellipsis.
+pub fn headed_truncate(text: str, max: u64) -> str {
+    if text.len <= max { return base.own(text) }
+    if max == 0 { return "" }
+    let cut = text.floor_char_boundary(max)
+    let out = base.own(text[..cut])
+    out.push("…")
+    move out
+}
+
+/// What a tab shows in its tab button.
+pub fn headed_tab_label(tab: HeadedTab) -> str {
+    if !tab.title.is_empty() { return headed_truncate(tab.title, HEADED_TITLE_MAX) }
+    if !tab.url.is_empty() && tab.url != "about:blank" { return headed_truncate(tab.url, HEADED_TITLE_MAX) }
+    "New Tab"
+}
+
+pub fn headed_zoom_clamp(z: i32) -> i32 {
+    std.num.clamp(z, HEADED_ZOOM_MIN, HEADED_ZOOM_MAX)
+}
+
+/// Nearest whole percent for screen coordinates: `value` points at `zoom` percent.
+pub fn headed_css(value: f32, zoom: i32) -> f32 {
+    let z: f32 = headed_zoom_clamp(zoom).to_f32() / 100.0
+    if z <= 0.0 { return value }
+    value / z
+}
+
+/// Records `url` as the tab's current place, adding a new history entry unless it is already
+/// the current one. Moving back and then navigating drops the forward entries.
+pub fn headed_commit_tab(mut tab: HeadedTab, url: str, title: str) {
+    tab.url = url.clone()
+    tab.title = title.clone()
+    if tab.history.is_empty() {
+        tab.history.push(url.clone())
+        tab.at = 0u64
+        return
+    }
+    if tab.at >= tab.history.len() { tab.at = tab.history.len() - 1u64 }
+    if tab.history[tab.at] == url { return }
+    tab.history.truncate(tab.at + 1u64)
+    tab.history.push(url.clone())
+    tab.at = tab.history.len() - 1u64
+}
+
+/// Moves the tab to `delta` entries in its own history; `.None` when there is no entry there.
+pub fn headed_step_history(mut tab: HeadedTab, delta: i64) -> Option<str> {
+    let want: i64 = tab.at.to_i64() + delta
+    if want < 0 || want >= tab.history.len().to_i64() { return .None }
+    tab.at = want.to_u64()
+    .Some(tab.history[tab.at].clone())
+}
+
+/// History entries that contain `query`, newest first, without the current address, at most
+/// `HEADED_SUGGEST_MAX`.
+pub fn headed_suggest(history: Vec<str>, query: str, current: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let q = headed_lower(query.trim())
+    if q.is_empty() { return move out }
+    let i = history.len()
+    while i > 0 {
+        i -= 1u64
+        let item = history[i]
+        if item == current || item == query.trim() { continue }
+        if headed_lower(item).contains(q) {
+            out.push(item.clone())
+            if out.len() >= HEADED_SUGGEST_MAX { break }
+        }
+    }
+    move out
+}
+
+/// Adds `url` to the visited list, moving an existing entry to the end and capping the list.
+pub fn headed_note_history(mut state: HeadedState, url: str) {
+    if url.is_empty() || url == "about:blank" { return }
+    let i = 0u64
+    while i < state.history.len() {
+        if state.history[i] == url {
+            let _ = state.history.remove(i)
+            break
+        }
+        i += 1u64
+    }
+    state.history.push(url.clone())
+    while state.history.len() > HEADED_HISTORY_MAX {
+        let _ = state.history.remove(0)
+    }
+}
+
+pub fn headed_add_bookmark(mut state: HeadedState, url: str, title: str) {
+    if url.is_empty() || url == "about:blank" { return }
+    for b in state.bookmarks {
+        if b.url == url { return }
+    }
+    state.bookmarks.push(HeadedBookmark { url: url.clone(), title: title.clone() })
+}
+
+pub fn headed_remove_bookmark(mut state: HeadedState, ix: u64) {
+    if ix < state.bookmarks.len() {
+        let _ = state.bookmarks.remove(ix)
+    }
+}
+
+pub fn headed_panel_open(s: HeadedState) -> bool {
+    s.show_history || s.show_bookmarks || s.show_settings
+}
+
+/// Total height of the tab strip, toolbar, optional bars and status line, including padding
+/// and gaps. The viewport takes what is left of the window.
+pub fn headed_chrome_height(s: HeadedState) -> f32 {
+    let h: f32 = 2.0 * HEADED_PAD + HEADED_TAB_H + HEADED_BAR_H + HEADED_STATUS_H + 3.0 * HEADED_GAP
+    if s.show_find { h += HEADED_FIND_H + HEADED_GAP }
+    if headed_panel_open(s) { h += HEADED_PANEL_H + HEADED_GAP }
+    h
+}
+
+pub fn headed_viewport_size(s: HeadedState) -> (f32, f32) {
+    let w = std.num.max(s.win_w - 2.0 * HEADED_PAD, 1.0)
+    let h = std.num.max(s.win_h - headed_chrome_height(s), 1.0)
+    (w, h)
+}
+
+pub fn headed_push(mut s: HeadedState, move act: HeadedAction) {
+    if s.actions.is_empty() {
+        s.actions.push(move act)
+        return
+    }
+    let n = s.actions.len()
+    match move act {
+        HeadedAction.Text { text } => {
+            match s.actions[n - 1u64] {
+                HeadedAction.Text { text: prev } => {
+                    let merged = prev.clone()
+                    merged.push(text)
+                    s.actions[n - 1u64] = HeadedAction.Text { text: move merged }
+                }
+                _ => s.actions.push(HeadedAction.Text { text: move text })
+            }
+        }
+        HeadedAction.Wheel { x, y, dx, dy } => {
+            match s.actions[n - 1u64] {
+                HeadedAction.Wheel { x: _, y: _, dx: prev_dx, dy: prev_dy } => {
+                    s.actions[n - 1u64] = HeadedAction.Wheel { x, y, dx: prev_dx + dx, dy: prev_dy + dy }
+                }
+                _ => s.actions.push(HeadedAction.Wheel { x, y, dx, dy })
+            }
+        }
+        other => s.actions.push(move other)
+    }
+}
+
+/// Whether a Cmd/Ctrl chord belongs to the browser chrome rather than the page.
+pub fn headed_browser_shortcut(key: ui.KeyIn) -> bool {
+    match key {
+        ui.KeyIn.Char { ch } => ch is 'r' | 't' | 'w' | 'f' | 'l' | 'p' | 's' | 'd' | '+' | '=' | '-' | '0' | '[' | ']'
+        _ => true
+    }
+}

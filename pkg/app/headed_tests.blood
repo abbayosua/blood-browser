@@ -1,0 +1,218 @@
+namespace app
+
+priv fn headed_test_state(url: str) -> HeadedState {
+    let tabs: Vec<HeadedTab> = []
+    tabs.push(HeadedTab.new(url))
+    HeadedState { tabs: move tabs, address: url.clone(), win_w: 1008.0, win_h: 694.0 }
+}
+
+priv fn headed_test_on(mut s: HeadedState, move msg: HeadedMsg) {
+    let cmds = ui.Cmds.new<HeadedMsg>()
+    let _ = headed_on(mut s, move msg, move cmds)
+}
+
+test "headed: truncate keeps short text and cuts long text at a UTF-8 boundary" {
+    assert headed_truncate("hello", 10) == "hello"
+    assert headed_truncate("hello world", 5) == "hello…"
+    assert headed_truncate("ééééé", 5) == "éé…"
+    assert headed_truncate("abc", 0) == ""
+}
+
+test "headed: tab commit records history, ignores repeats and drops forward entries" {
+    let tab = HeadedTab.new("https://a.test/")
+    headed_commit_tab(mut tab, "https://a.test/", "A")
+    assert tab.history.len() == 1u64 && tab.at == 0u64
+    headed_commit_tab(mut tab, "https://b.test/", "B")
+    headed_commit_tab(mut tab, "https://c.test/", "C")
+    assert tab.history.len() == 3u64 && tab.at == 2u64
+    assert tab.url == "https://c.test/"
+    assert headed_step_history(mut tab, -1) == .Some("https://b.test/")
+    assert tab.at == 1u64
+    headed_commit_tab(mut tab, "https://d.test/", "D")
+    assert tab.history.len() == 3u64
+    assert tab.history[0] == "https://a.test/"
+    assert tab.history[1] == "https://b.test/"
+    assert tab.history[2] == "https://d.test/"
+    assert tab.at == 2u64
+    assert headed_step_history(mut tab, 1) == .None
+    assert headed_step_history(mut tab, -5) == .None
+}
+
+test "headed: tab label uses title, falls back to URL, then New Tab" {
+    let tab = HeadedTab.new("https://example.test/very/long/address/that/does/not/fit")
+    assert headed_tab_label(tab) == "https://example.test/very/lo…"
+    let titled = HeadedTab { title: "Example", ..tab }
+    assert headed_tab_label(titled) == "Example"
+    let blank = HeadedTab.new("about:blank")
+    assert headed_tab_label(blank) == "New Tab"
+}
+
+test "headed: suggestions match history newest first, skip the current address and stop at the cap" {
+    let history: Vec<str> = []
+    for i in 0..10u64 { history.push("https://site.test/page/$i") }
+    history.push("https://example.test/")
+    history.push("https://example.test/other")
+    let got = headed_suggest(history, "example", "https://example.test/other")
+    assert got.len() == 1u64 && got[0] == "https://example.test/"
+    let many = headed_suggest(history, "site.test", "")
+    assert many.len() == HEADED_SUGGEST_MAX
+    assert many[0] == "https://site.test/page/9"
+    assert headed_suggest(history, "   ", "").len() == 0u64
+    assert headed_suggest(history, "no-such-thing", "").len() == 0u64
+}
+
+test "headed: visited history moves repeats to the end and keeps the cap" {
+    let st = headed_test_state("about:blank")
+    headed_note_history(mut st, "https://a.test/")
+    headed_note_history(mut st, "https://b.test/")
+    headed_note_history(mut st, "https://a.test/")
+    assert st.history.len() == 2u64
+    assert st.history[0] == "https://b.test/"
+    assert st.history[1] == "https://a.test/"
+    for i in 0..HEADED_HISTORY_MAX + 5u64 {
+        headed_note_history(mut st, "https://many.test/$i")
+    }
+    assert st.history.len() == HEADED_HISTORY_MAX
+    assert st.history[HEADED_HISTORY_MAX - 1u64] == "https://many.test/${HEADED_HISTORY_MAX + 4u64}"
+}
+
+test "headed: bookmarks are added once and removed by index" {
+    let s = headed_test_state("https://a.test/")
+    headed_add_bookmark(mut s, "https://a.test/", "A")
+    headed_add_bookmark(mut s, "https://a.test/", "A again")
+    assert s.bookmarks.len() == 1u64 && s.bookmarks[0].title == "A"
+    headed_add_bookmark(mut s, "https://b.test/", "B")
+    headed_remove_bookmark(mut s, 0u64)
+    assert s.bookmarks.len() == 1u64 && s.bookmarks[0].url == "https://b.test/"
+    headed_add_bookmark(mut s, "about:blank", "Blank")
+    assert s.bookmarks.len() == 1u64
+}
+
+test "headed: zoom clamps and CSS coordinates scale by zoom" {
+    assert headed_zoom_clamp(10) == HEADED_ZOOM_MIN
+    assert headed_zoom_clamp(500) == HEADED_ZOOM_MAX
+    assert headed_zoom_clamp(110) == 110
+    assert headed_css(200.0, 100) == 200.0
+    assert headed_css(200.0, 200) == 100.0
+    assert headed_css(150.0, 50) == 300.0
+}
+
+test "headed: chrome height grows with find bar and panels; viewport is the rest" {
+    let s = headed_test_state("https://a.test/")
+    assert headed_chrome_height(s) == 94.0
+    assert headed_viewport_size(s) == (1000.0, 600.0)
+    let with_find = HeadedState { show_find: true, ..s }
+    assert headed_chrome_height(with_find) == 126.0
+    assert headed_viewport_size(with_find) == (1000.0, 568.0)
+    let with_panel = HeadedState { show_history: true, ..s }
+    assert headed_chrome_height(with_panel) == 230.0
+    assert headed_viewport_size(with_panel) == (1000.0, 464.0)
+}
+
+test "headed: queued actions merge consecutive text and wheel input" {
+    let s = headed_test_state("https://a.test/")
+    headed_push(mut s, HeadedAction.Text { text: "he" })
+    headed_push(mut s, HeadedAction.Text { text: "llo" })
+    headed_push(mut s, HeadedAction.Wheel { x: 10.0, y: 20.0, dx: 0.0, dy: 5.0 })
+    headed_push(mut s, HeadedAction.Wheel { x: 30.0, y: 20.0, dx: 1.0, dy: 6.0 })
+    headed_push(mut s, HeadedAction.Click { x: 1.0, y: 2.0, clicks: 1u32 })
+    assert s.actions.len() == 3u64
+    match s.actions[0] {
+        HeadedAction.Text { text } => assert text == "hello"
+        _ => assert false
+    }
+    match s.actions[1] {
+        HeadedAction.Wheel { x, y, dx, dy } => assert x == 30.0 && y == 20.0 && dx == 1.0 && dy == 11.0
+        _ => assert false
+    }
+}
+
+test "headed: browser shortcuts pass to the toolbar, page shortcuts stay in the page" {
+    assert headed_browser_shortcut(ui.KeyIn.Char { ch: 'r' })
+    assert headed_browser_shortcut(ui.KeyIn.Char { ch: 't' })
+    assert headed_browser_shortcut(ui.KeyIn.Char { ch: '[' })
+    assert !headed_browser_shortcut(ui.KeyIn.Char { ch: 'c' })
+    assert !headed_browser_shortcut(ui.KeyIn.Char { ch: 'v' })
+    assert !headed_browser_shortcut(ui.KeyIn.Char { ch: 'a' })
+}
+
+test "headed: on queues navigation, tabs, find and page input" {
+    let s = headed_test_state("https://a.test/")
+    headed_test_on(mut s, HeadedMsg.Go)
+    assert s.actions.len() == 1u64
+    match s.actions[0] {
+        HeadedAction.Navigate { url } => assert url == "https://a.test/"
+        _ => assert false
+    }
+    s.actions.clear()
+    headed_test_on(mut s, HeadedMsg.Address { text: "example.test" })
+    assert s.address == "example.test"
+    headed_test_on(mut s, HeadedMsg.Go)
+    assert s.actions.len() == 1u64
+    match s.actions[0] {
+        HeadedAction.Navigate { url } => assert url == "https://example.test"
+        _ => assert false
+    }
+    s.actions.clear()
+    headed_test_on(mut s, HeadedMsg.NewTab)
+    assert s.actions.len() == 1u64
+    headed_test_on(mut s, HeadedMsg.ToggleFind)
+    assert s.show_find
+    headed_test_on(mut s, HeadedMsg.ToggleHistory)
+    assert s.show_history && s.show_find
+    headed_test_on(mut s, HeadedMsg.ToggleSettings)
+    assert s.show_settings && !s.show_history && !s.show_bookmarks
+    headed_test_on(mut s, HeadedMsg.Bookmark)
+    assert s.bookmarks.len() == 1u64 && s.bookmarks[0].url == "https://a.test/"
+    headed_test_on(mut s, HeadedMsg.Bookmark)
+    assert s.bookmarks.len() == 1u64
+}
+
+test "headed: press/move/release becomes a click or drag and wheel queues scrolling" {
+    let s = headed_test_state("https://a.test/")
+    headed_test_on(mut s, HeadedMsg.PageDown { x: 10.0, y: 20.0, clicks: 1u32 })
+    assert s.pressed
+    headed_test_on(mut s, HeadedMsg.PageUp { x: 11.0, y: 21.0 })
+    assert !s.pressed
+    assert s.actions.len() == 1u64
+    match s.actions[0] {
+        HeadedAction.Click { x, y, clicks } => assert x == 10.0 && y == 20.0 && clicks == 1u32
+        _ => assert false
+    }
+    s.actions.clear()
+    headed_test_on(mut s, HeadedMsg.PageDown { x: 10.0, y: 20.0, clicks: 1u32 })
+    headed_test_on(mut s, HeadedMsg.PageMove { x: 90.0, y: 60.0 })
+    headed_test_on(mut s, HeadedMsg.PageUp { x: 90.0, y: 60.0 })
+    match s.actions[0] {
+        HeadedAction.Drag { x, y, to_x, to_y } => assert x == 10.0 && y == 20.0 && to_x == 90.0 && to_y == 60.0
+        _ => assert false
+    }
+    s.actions.clear()
+    headed_test_on(mut s, HeadedMsg.PageWheel { x: 5.0, y: 6.0, dx: 0.0, dy: 30.0 })
+    match s.actions[0] {
+        HeadedAction.Wheel { x, y, dx, dy } => assert x == 5.0 && y == 6.0 && dx == 0.0 && dy == 30.0
+        _ => assert false
+    }
+}
+
+test "headed: draw builds the window, tab bar, toolbar and viewport" {
+    let s = headed_test_state("https://a.test/")
+    let w = ui.Scene.open<HeadedMsg>(128u64, 1008.0, 694.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, headed_draw)
+    assert w.node_count() > 20u64
+}
+
+test "headed: activating the New Tab button through the scene queues NewTab" {
+    let s = headed_test_state("https://a.test/")
+    let w = ui.Scene.open<HeadedMsg>(128u64, 1008.0, 694.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, headed_draw)
+    let id = ui.key("root").child("main").child("tabs").child("newtab")
+    w.input_with(mut s, ui.Input.Activate { id }, headed_draw, headed_on)
+    assert s.actions.len() == 1u64
+    match s.actions[0] {
+        HeadedAction.NewTab => assert true
+        _ => assert false
+    }
+}

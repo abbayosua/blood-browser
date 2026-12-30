@@ -52,6 +52,8 @@ pub struct Job {
     pub delay_ms: u64 = 0
     /// Page time to let pass after loading, without waiting for it. 0 for none.
     pub advance_ms: u64 = 0
+    /// Try to clear a Cloudflare Turnstile challenge before waiting for selectors or actions.
+    pub solve_turnstile: bool = false
     /// For the whole job. What has loaded when `until` runs out of time is still rendered; a missing
     /// document, selector or function is a failure.
     pub timeout_ms: u64 = 30_000

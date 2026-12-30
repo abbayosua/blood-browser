@@ -1,0 +1,419 @@
+/// Drawing and message handling for the headed browser window. All page work happens in the
+/// caller's loop (`headed.blood`): this file only changes `HeadedState` and queues
+/// `HeadedAction`s for the browser chrome, panels and page viewport.
+namespace app
+
+priv fn headed_button_style(mut v: ui.View<HeadedMsg>, t: ui.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 2.0)
+        radius: 5.0
+        bg: .Some(t.surface)
+        hover_bg: .Some(t.border)
+        pressed_bg: .Some(t.accent)
+        color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+}
+
+priv fn headed_tab_style(mut v: ui.View<HeadedMsg>, t: ui.Theme, active: bool) -> ui.StyleId {
+    if active {
+        return v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 3.0)
+            radius: 6.0
+            bg: .Some(t.accent)
+            hover_bg: .Some(t.accent)
+            pressed_bg: .Some(t.accent)
+            color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        })
+    }
+    v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 3.0)
+        radius: 6.0
+        bg: .Some(t.surface)
+        hover_bg: .Some(t.border)
+        pressed_bg: .Some(t.border)
+        color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+}
+
+priv fn headed_style_text(mut v: ui.View<HeadedMsg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: .Some(color) })
+}
+
+priv fn headed_style_item(mut v: ui.View<HeadedMsg>, t: ui.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 2.0)
+        radius: 4.0
+        bg: .Some(t.surface)
+        hover_bg: .Some(t.border)
+        pressed_bg: .Some(t.accent)
+        color: .Some(t.text)
+        text_align: .Some(ui.TextAlign.Left)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+}
+
+priv fn headed_viewport_input(move e: ui.InputEvent) -> ui.Reply<HeadedMsg> {
+    let mods = e.mods
+    match move e.kind {
+        ui.InputKind.Down { button, clicks } => {
+            if button is ui.Button.Left { .Send(HeadedMsg.PageDown { x: e.x, y: e.y, clicks }) } else { .Pass }
+        }
+        ui.InputKind.Move => .Send(HeadedMsg.PageMove { x: e.x, y: e.y })
+        ui.InputKind.Up { button } => {
+            if button is ui.Button.Left { .Send(HeadedMsg.PageUp { x: e.x, y: e.y }) } else { .Pass }
+        }
+        ui.InputKind.Wheel { dx, dy, precise } => {
+            let _ = precise
+            .Send(HeadedMsg.PageWheel { x: e.x, y: e.y, dx, dy })
+        }
+        ui.InputKind.Key { key, repeat } => {
+            if (mods.cmd || mods.ctrl) && headed_browser_shortcut(key) { return .Pass }
+            .Send(HeadedMsg.PageKey { key, mods, repeat })
+        }
+        ui.InputKind.Text { text } => .Send(HeadedMsg.PageText { text })
+        ui.InputKind.Focus => .Take
+        _ => .Pass
+    }
+}
+
+pub fn headed_draw(s: HeadedState, mut v: ui.View<HeadedMsg>) {
+    let t = ui.Theme.dark()
+    let tab = s.tabs[s.active]
+    let root_style = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(HEADED_PAD) })
+    let small = headed_button_style(mut v, t)
+    let item_st = headed_style_item(mut v, t)
+    let muted_text = headed_style_text(mut v, 11.0, t.muted)
+    let panel_style = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.all(4.0) })
+    let vp_style = v.style(ui.Style { bg: .Some(t.surface), clip_children: true })
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_style }, |mut v| {
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: HEADED_GAP }, |mut v| {
+            v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, HeadedMsg.Reload)
+            v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true }, HeadedMsg.NewTab)
+            v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, HeadedMsg.CloseTab { ix: s.active })
+            v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, HeadedMsg.ToggleFind)
+            v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true }, HeadedMsg.FocusAddress)
+            v.key(ui.KeyIn.Char { ch: '+' }, ui.Mods { cmd: true }, HeadedMsg.ZoomIn)
+            v.key(ui.KeyIn.Char { ch: '=' }, ui.Mods { cmd: true }, HeadedMsg.ZoomIn)
+            v.key(ui.KeyIn.Char { ch: '-' }, ui.Mods { cmd: true }, HeadedMsg.ZoomOut)
+            v.key(ui.KeyIn.Char { ch: '0' }, ui.Mods { cmd: true }, HeadedMsg.ZoomReset)
+            v.key(ui.KeyIn.Char { ch: '[' }, ui.Mods { cmd: true }, HeadedMsg.Back)
+            v.key(ui.KeyIn.Char { ch: ']' }, ui.Mods { cmd: true }, HeadedMsg.Forward)
+            v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { cmd: true }, HeadedMsg.Print)
+            v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, HeadedMsg.SavePage)
+            v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, HeadedMsg.Bookmark)
+
+            v.row("tabs", ui.Box { w: .Fill, h: .Fixed(HEADED_TAB_H), gap: HEADED_GAP }, |mut v| {
+                for i in 0..s.tabs.len() {
+                    let active = i == s.active
+                    let style = headed_tab_style(mut v, t, active)
+                    v.button_box("tab-$i", headed_tab_label(s.tabs[i]), ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, style, HeadedMsg.SwitchTab { ix: i })
+                    v.button_box("tabx-$i", "x", ui.Sizing.Fixed { pt: 18.0 }, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.CloseTab { ix: i })
+                }
+                v.button_box("newtab", "+", ui.Sizing.Fixed { pt: 26.0 }, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.NewTab)
+            })
+
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(HEADED_BAR_H), gap: HEADED_GAP }, |mut v| {
+                v.button_box("back", "Back", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.Back)
+                v.button_box("forward", "Fwd", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.Forward)
+                v.button_box("reload", "Reload", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.Reload)
+                v.button_box("stop", "Stop", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.Stop)
+                v.field("address", "Address", s.address, ui.FieldSpec { w: .Fill, h: .Fixed(24.0) }, |move text| HeadedMsg.Address { text: move text })
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, HeadedMsg.Go)
+                v.on_key(ui.KeyIn.Tab, ui.Mods {}, HeadedMsg.AcceptSuggestion)
+                v.button_box("go", "Go", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.Go)
+                v.button_box("find", "Find", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.ToggleFind)
+                v.button_box("zoom_out", "-", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.ZoomOut)
+                v.button_box("zoom_reset", "${tab.zoom}%", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.ZoomReset)
+                v.button_box("zoom_in", "+", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.ZoomIn)
+                v.button_box("bookmark", "Mark", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.Bookmark)
+                v.button_box("history", "History", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.ToggleHistory)
+                v.button_box("bookmarks", "Marks", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.ToggleBookmarks)
+                v.button_box("settings", "Menu", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.ToggleSettings)
+            })
+
+            if s.show_find {
+                v.row("findbar", ui.Box { w: .Fill, h: .Fixed(HEADED_FIND_H), gap: HEADED_GAP }, |mut v| {
+                    v.field("find_input", "Find in page", s.find_text, ui.FieldSpec { w: .Fill, h: .Fixed(24.0) }, |move text| HeadedMsg.Find { text: move text })
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, HeadedMsg.FindNext)
+                    v.on_key(ui.KeyIn.Escape, ui.Mods {}, HeadedMsg.FindClose)
+                    v.button_box("find_prev", "Prev", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.FindPrev)
+                    v.button_box("find_next", "Next", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.FindNext)
+                    v.button_box("find_close", "Close", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, small, HeadedMsg.FindClose)
+                    v.text_box("find_status", s.find_status, ui.Sizing.Hug, ui.Sizing.Fixed { pt: 24.0 }, muted_text)
+                })
+            }
+
+            if s.show_history {
+                v.col("panel", ui.Box { w: .Fill, h: .Fixed(HEADED_PANEL_H), gap: 2.0, style: panel_style }, |mut v| {
+                    v.row("history_head", ui.Box { w: .Fill, h: .Fixed(22.0), gap: HEADED_GAP }, |mut v| {
+                        v.text_box("history_title", "History (${s.history.len()})", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 22.0 }, muted_text)
+                        v.button_box("history_clear", "Clear", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 22.0 }, small, HeadedMsg.ClearHistory)
+                        v.button_box("history_close", "Close", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 22.0 }, small, HeadedMsg.ToggleHistory)
+                    })
+                    v.scroll("history_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                        let n = s.history.len()
+                        let i = n
+                        while i > 0 {
+                            i -= 1u64
+                            v.button_box("hist-$i", headed_truncate(s.history[i], 120), ui.Sizing.Fill, ui.Sizing.Fixed { pt: HEADED_ROW_H }, item_st, HeadedMsg.OpenHistory { ix: i })
+                        }
+                    })
+                })
+            }
+
+            if s.show_bookmarks {
+                v.col("panel", ui.Box { w: .Fill, h: .Fixed(HEADED_PANEL_H), gap: 2.0, style: panel_style }, |mut v| {
+                    v.row("marks_head", ui.Box { w: .Fill, h: .Fixed(22.0), gap: HEADED_GAP }, |mut v| {
+                        v.text_box("marks_title", "Bookmarks (${s.bookmarks.len()})", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 22.0 }, muted_text)
+                        v.button_box("marks_clear", "Clear", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 22.0 }, small, HeadedMsg.ClearBookmarks)
+                        v.button_box("marks_close", "Close", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 22.0 }, small, HeadedMsg.ToggleBookmarks)
+                    })
+                    v.scroll("marks_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                        for i in 0..s.bookmarks.len() {
+                            let label = if s.bookmarks[i].title.is_empty() { s.bookmarks[i].url.clone() } else { s.bookmarks[i].title.clone() }
+                            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(HEADED_ROW_H), gap: HEADED_GAP }, |mut v| {
+                                v.button_box("mark-$i", headed_truncate(label, 110), ui.Sizing.Fill, ui.Sizing.Fill, item_st, HeadedMsg.OpenBookmark { ix: i })
+                                v.button_box("markx-$i", "x", ui.Sizing.Fixed { pt: 24.0 }, ui.Sizing.Fill, small, HeadedMsg.RemoveBookmark { ix: i })
+                            })
+                        }
+                    })
+                })
+            }
+
+            if s.show_settings {
+                v.col("panel", ui.Box { w: .Fill, h: .Fixed(HEADED_PANEL_H), gap: 2.0, style: panel_style }, |mut v| {
+                    v.row("settings_head", ui.Box { w: .Fill, h: .Fixed(22.0), gap: HEADED_GAP }, |mut v| {
+                        v.text_box("settings_title", "Blood Browser $VERSION — menu", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 22.0 }, muted_text)
+                        v.button_box("settings_print", "Print", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 22.0 }, small, HeadedMsg.Print)
+                        v.button_box("settings_save", "Save Page", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 22.0 }, small, HeadedMsg.SavePage)
+                        v.button_box("settings_cookies", "Cookies", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 22.0 }, small, HeadedMsg.ShowCookies)
+                        v.button_box("settings_close", "Close", ui.Sizing.Hug, ui.Sizing.Fixed { pt: 22.0 }, small, HeadedMsg.ToggleSettings)
+                    })
+                    v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                        v.text("settings_info", "Engine: Blood Browser $VERSION — JavaScript interpreter, software WebGL, no audio/video, no WebRTC.", muted_text)
+                        v.text("settings_zoom", "Zoom: ${tab.zoom}%  Tabs: ${s.tabs.len()}  History: ${s.history.len()}  Bookmarks: ${s.bookmarks.len()}", muted_text)
+                        if s.cookies.len() > 0 {
+                            v.text("settings_cookies_title", "Cookies (${s.cookies.len()}):", muted_text)
+                            for i in 0..s.cookies.len() {
+                                v.text_box("cookie-$i", s.cookies[i], ui.Sizing.Fill, ui.Sizing.Hug, muted_text)
+                            }
+                        } else {
+                            v.text("settings_no_cookies", "No cookies listed. Press Cookies to read the session jar.", muted_text)
+                        }
+                    })
+                })
+            }
+
+            v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: vp_style }, |mut v| {
+                if s.page_w > 0.0 && s.page_h > 0.0 && !s.image.is_none() {
+                    v.image("page", ui.Size { w: s.page_w, h: s.page_h }, s.image)
+                } else if s.loading {
+                    v.text("loading", "Loading…", muted_text)
+                } else {
+                    v.text("blank", "No page", muted_text)
+                }
+            })
+            v.on_input(|move e| headed_viewport_input(move e))
+
+            v.row("statusbar", ui.Box { w: .Fill, h: .Fixed(HEADED_STATUS_H), gap: HEADED_GAP }, |mut v| {
+                let status = if s.status.is_empty() { s.address.clone() } else { s.status.clone() }
+                v.text_box("status_text", headed_truncate(status, 160), ui.Sizing.Fill, ui.Sizing.Fixed { pt: HEADED_STATUS_H }, muted_text)
+            })
+        })
+
+        if s.suggestions.len() > 0 {
+            let top_pad = HEADED_PAD + HEADED_TAB_H + HEADED_GAP + HEADED_BAR_H + HEADED_GAP
+            let overlay_style = v.style(ui.Style {
+                pad: ui.Insets { left: HEADED_PAD, top: top_pad, right: HEADED_PAD, bottom: 0.0, specified: true }
+                overlay: true
+                blocks_input: false
+            })
+            let box_style = v.style(ui.Style {
+                bg: .Some(t.surface)
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: 6.0
+                pad: ui.Insets.all(2.0)
+                shadow_blur: 10.0
+                shadow_dy: 4.0
+                shadow_alpha: 0.25
+            })
+            v.col("suggestions", ui.Box { w: .Fill, h: .Fill, style: overlay_style }, |mut v| {
+                v.col("suggest_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: box_style }, |mut v| {
+                    for i in 0..s.suggestions.len() {
+                        v.button_box("sug-$i", headed_truncate(s.suggestions[i], 96), ui.Sizing.Fill, ui.Sizing.Fixed { pt: HEADED_ROW_H }, item_st, HeadedMsg.OpenSuggestion { ix: i })
+                    }
+                })
+            })
+        }
+    })
+}
+
+pub fn headed_on(mut s: HeadedState, move msg: HeadedMsg, move cmds: ui.Cmds<HeadedMsg>) -> ui.Cmds<HeadedMsg> {
+    match move msg {
+        HeadedMsg.None => ()
+        HeadedMsg.Address { text } => {
+            s.address = text
+            s.suggestions = headed_suggest(s.history, s.address, s.tabs[s.active].url)
+        }
+        HeadedMsg.Find { text } => { s.find_text = text }
+        HeadedMsg.Go => {
+            let target = tidy_url(s.address.clone()) catch {
+                ApiError { message, .. } => {
+                    s.status = "Address: $message"
+                    return move cmds
+                }
+            }
+            s.suggestions.clear()
+            headed_push(mut s, HeadedAction.Navigate { url: target })
+        }
+        HeadedMsg.Back => headed_push(mut s, HeadedAction.Back)
+        HeadedMsg.Forward => headed_push(mut s, HeadedAction.Forward)
+        HeadedMsg.Reload => headed_push(mut s, HeadedAction.Reload)
+        HeadedMsg.Stop => {
+            if s.loading { s.stop_requested = true } else { s.status = "Nothing is loading" }
+        }
+        HeadedMsg.NewTab => {
+            if s.tabs.len() < HEADED_MAX_TABS { headed_push(mut s, HeadedAction.NewTab) }
+            else { s.status = "Tab limit reached" }
+        }
+        HeadedMsg.SwitchTab { ix } => {
+            if ix < s.tabs.len() && ix != s.active { headed_push(mut s, HeadedAction.SwitchTab { ix }) }
+        }
+        HeadedMsg.CloseTab { ix } => {
+            if ix < s.tabs.len() { headed_push(mut s, HeadedAction.CloseTab { ix }) }
+        }
+        HeadedMsg.AcceptSuggestion => {
+            if s.suggestions.len() > 0 {
+                s.address = s.suggestions[0].clone()
+                s.suggestions.clear()
+            }
+        }
+        HeadedMsg.OpenSuggestion { ix } => {
+            if ix < s.suggestions.len() {
+                let url = s.suggestions[ix].clone()
+                s.address = url.clone()
+                s.suggestions.clear()
+                headed_push(mut s, HeadedAction.Navigate { url })
+            }
+        }
+        HeadedMsg.FocusAddress => {
+            s.address = s.tabs[s.active].url.clone()
+            s.suggestions.clear()
+            cmds.focus(ui.key("root").child("main").child("bar").child("address"))
+        }
+        HeadedMsg.ToggleFind => {
+            s.show_find = !s.show_find
+            if s.show_find {
+                cmds.focus(ui.key("root").child("main").child("findbar").child("find_input"))
+            } else {
+                s.find_status = ""
+            }
+        }
+        HeadedMsg.FindNext => headed_push(mut s, HeadedAction.Find { text: s.find_text.clone(), forward: true, fresh: false })
+        HeadedMsg.FindPrev => headed_push(mut s, HeadedAction.Find { text: s.find_text.clone(), forward: false, fresh: false })
+        HeadedMsg.FindClose => {
+            s.show_find = false
+            s.find_status = ""
+        }
+        HeadedMsg.ZoomIn => headed_push(mut s, HeadedAction.ZoomIn)
+        HeadedMsg.ZoomOut => headed_push(mut s, HeadedAction.ZoomOut)
+        HeadedMsg.ZoomReset => headed_push(mut s, HeadedAction.ZoomReset)
+        HeadedMsg.Bookmark => {
+            let tab = s.tabs[s.active]
+            headed_add_bookmark(mut s, tab.url.clone(), tab.title.clone())
+            s.status = "Bookmarked ${headed_truncate(tab.url, 50)}"
+        }
+        HeadedMsg.ToggleHistory => {
+            s.show_history = !s.show_history
+            s.show_bookmarks = false
+            s.show_settings = false
+        }
+        HeadedMsg.ToggleBookmarks => {
+            s.show_bookmarks = !s.show_bookmarks
+            s.show_history = false
+            s.show_settings = false
+        }
+        HeadedMsg.ToggleSettings => {
+            s.show_settings = !s.show_settings
+            s.show_history = false
+            s.show_bookmarks = false
+        }
+        HeadedMsg.OpenHistory { ix } => {
+            if ix < s.history.len() {
+                let url = s.history[ix].clone()
+                s.address = url.clone()
+                s.show_history = false
+                headed_push(mut s, HeadedAction.Navigate { url })
+            }
+        }
+        HeadedMsg.OpenBookmark { ix } => {
+            if ix < s.bookmarks.len() {
+                let url = s.bookmarks[ix].url.clone()
+                s.address = url.clone()
+                s.show_bookmarks = false
+                headed_push(mut s, HeadedAction.Navigate { url })
+            }
+        }
+        HeadedMsg.RemoveBookmark { ix } => headed_remove_bookmark(mut s, ix)
+        HeadedMsg.ClearHistory => {
+            s.history.clear()
+            s.suggestions.clear()
+            s.status = "History cleared"
+        }
+        HeadedMsg.ClearBookmarks => {
+            s.bookmarks.clear()
+            s.status = "Bookmarks cleared"
+        }
+        HeadedMsg.ShowCookies => headed_push(mut s, HeadedAction.Cookies)
+        HeadedMsg.Print => headed_push(mut s, HeadedAction.Print)
+        HeadedMsg.SavePage => headed_push(mut s, HeadedAction.SavePage)
+        HeadedMsg.PageDown { x, y, clicks } => {
+            s.pressed = true
+            s.press_x = x
+            s.press_y = y
+            s.pointer_x = x
+            s.pointer_y = y
+            s.press_clicks = clicks
+        }
+        HeadedMsg.PageMove { x, y } => {
+            s.pointer_x = x
+            s.pointer_y = y
+            if !s.pressed {
+                let now = std.perf.now_ns()
+                if now >= s.hover_due_ns {
+                    s.hover_due_ns = now + HEADED_HOVER_MS * 1_000_000u64
+                    headed_push(mut s, HeadedAction.Hover { x, y })
+                }
+            }
+        }
+        HeadedMsg.PageUp { x, y } => {
+            if s.pressed {
+                s.pressed = false
+                let dx = std.f32.abs(x - s.press_x)
+                let dy = std.f32.abs(y - s.press_y)
+                if dx > HEADED_DRAG_PX || dy > HEADED_DRAG_PX {
+                    headed_push(mut s, HeadedAction.Drag { x: s.press_x, y: s.press_y, to_x: x, to_y: y })
+                } else {
+                    headed_push(mut s, HeadedAction.Click { x: s.press_x, y: s.press_y, clicks: s.press_clicks })
+                }
+            }
+        }
+        HeadedMsg.PageHover { x, y } => {
+            let now = std.perf.now_ns()
+            if now >= s.hover_due_ns {
+                s.hover_due_ns = now + HEADED_HOVER_MS * 1_000_000u64
+                headed_push(mut s, HeadedAction.Hover { x, y })
+            }
+        }
+        HeadedMsg.PageWheel { x, y, dx, dy } => headed_push(mut s, HeadedAction.Wheel { x, y, dx, dy })
+        HeadedMsg.PageKey { key, mods, repeat } => headed_push(mut s, HeadedAction.Key { key, mods, repeat })
+        HeadedMsg.PageText { text } => headed_push(mut s, HeadedAction.Text { text })
+        HeadedMsg.Quit => { s.quit = true }
+    }
+    move cmds
+}

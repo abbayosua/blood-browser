@@ -152,6 +152,8 @@ priv struct CdpPageConfig {
     files: bool = true
     private_networks: bool = true
     allow_origins: Vec<str> = []
+    /// A WebDriver session keeps `navigator.webdriver` true (W3C WebDriver).
+    webdriver: bool = false
     /// Trusted local operator setting, parsed only by `serve --cdp`; never from DevTools.
     memory_limit: u64 = js.PAGE_LIMIT
 }
